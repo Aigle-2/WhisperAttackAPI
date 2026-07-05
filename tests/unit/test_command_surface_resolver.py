@@ -315,6 +315,73 @@ def test_unavailable_f10_without_static_alternative_stays_terminally_rejected() 
     assert resolution.reason_code == "mission_action_inactive"
 
 
+def test_unavailable_embedded_f10_falls_through_to_an_available_static_command() -> None:
+    resolver = CommandSurfaceResolver(
+        [
+            _voiceattack("Request Taxi Clearance"),
+            _f10("Request Taxi Clearance", available=False),
+        ]
+    )
+
+    resolution = resolver.resolve("Ground, Request Taxi Clearance please")
+
+    assert resolution.decision is CommandResolutionDecision.RESOLVED
+    assert resolution.surface is not None
+    assert isinstance(resolution.surface.dispatch_target, VoiceAttackCommand)
+    assert resolution.surface.dispatch_target.command_name == "Request Taxi Clearance"
+
+
+def test_unavailable_embedded_f10_without_alternative_stays_terminally_rejected() -> None:
+    resolver = CommandSurfaceResolver([_f10("Request Taxi Clearance", available=False)])
+
+    resolution = resolver.resolve("Ground, Request Taxi Clearance please")
+
+    assert resolution.decision is CommandResolutionDecision.REJECTED
+    assert resolution.reason_code == "mission_action_inactive"
+
+
+def test_available_embedded_f10_still_wins_over_a_static_homonym() -> None:
+    resolver = CommandSurfaceResolver(
+        [
+            _voiceattack("Request Taxi Clearance"),
+            _f10("Request Taxi Clearance", available=True),
+        ]
+    )
+
+    resolution = resolver.resolve("Ground, Request Taxi Clearance please")
+
+    assert resolution.decision is CommandResolutionDecision.RESOLVED
+    assert resolution.surface is not None
+    assert isinstance(resolution.surface.dispatch_target, VaicomF10Action)
+
+
+def test_unavailable_fuzzy_f10_falls_through_to_an_available_static_command() -> None:
+    resolver = CommandSurfaceResolver(
+        [
+            _voiceattack("Request Taxi Clearance"),
+            _f10("Request Taxi Clearance", available=False),
+        ]
+    )
+
+    # Not exact and not contiguous ("requesting" != "request"), so only the fuzzy
+    # phase can resolve this utterance.
+    resolution = resolver.resolve("Requesting taxi clearance")
+
+    assert resolution.decision is CommandResolutionDecision.RESOLVED
+    assert resolution.surface is not None
+    assert isinstance(resolution.surface.dispatch_target, VoiceAttackCommand)
+    assert resolution.surface.dispatch_target.command_name == "Request Taxi Clearance"
+
+
+def test_unavailable_fuzzy_f10_without_alternative_stays_terminally_rejected() -> None:
+    resolver = CommandSurfaceResolver([_f10("Request Taxi Clearance", available=False)])
+
+    resolution = resolver.resolve("Requesting taxi clearance")
+
+    assert resolution.decision is CommandResolutionDecision.REJECTED
+    assert resolution.reason_code == "mission_action_inactive"
+
+
 def test_available_f10_still_wins_over_an_exact_static_command() -> None:
     resolver = CommandSurfaceResolver(
         [
@@ -328,6 +395,42 @@ def test_available_f10_still_wins_over_an_exact_static_command() -> None:
     assert resolution.decision is CommandResolutionDecision.RESOLVED
     assert resolution.surface is not None
     assert isinstance(resolution.surface.dispatch_target, VaicomF10Action)
+
+
+def test_underscore_f10_label_resolves_exactly_from_spoken_words() -> None:
+    # STT never emits an underscore: "farp alpha" must reach the FARP_ALPHA menu item.
+    resolver = CommandSurfaceResolver([_f10("FARP_ALPHA")])
+
+    resolution = resolver.resolve("farp alpha")
+
+    assert resolution.decision is CommandResolutionDecision.RESOLVED
+    assert resolution.surface is not None
+    assert resolution.surface.label == "FARP_ALPHA"
+
+
+def test_underscore_f10_label_is_matchable_embedded_in_a_long_call() -> None:
+    # FARP_ALPHA must tokenize as two words so the embedded phase (>= 2 tokens) sees it.
+    resolver = CommandSurfaceResolver([_f10("FARP_ALPHA")])
+
+    resolution = resolver.resolve("Ground, farp alpha please")
+
+    assert resolution.decision is CommandResolutionDecision.RESOLVED
+    assert resolution.surface is not None
+    assert isinstance(resolution.surface.dispatch_target, VaicomF10Action)
+    assert resolution.surface.label == "FARP_ALPHA"
+
+
+def test_underscore_f10_label_is_matchable_by_the_fuzzy_phase() -> None:
+    resolver = CommandSurfaceResolver([_f10("FARP_ALPHA")])
+
+    # Not exact and not contiguous ("alphaa" != "alpha"), so only the fuzzy phase can
+    # resolve this; a single-token "farp_alpha" label used to be skipped from fuzzy
+    # scoring entirely.
+    resolution = resolver.resolve("farp alphaa")
+
+    assert resolution.decision is CommandResolutionDecision.RESOLVED
+    assert resolution.surface is not None
+    assert resolution.surface.label == "FARP_ALPHA"
 
 
 def test_ambiguous_surfaces_abstain_without_typed_dispatch() -> None:

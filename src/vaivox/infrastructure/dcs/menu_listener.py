@@ -24,6 +24,14 @@ listener treats the marker as a menu mutation whose content never arrived: it in
 the settled map (fail closed — the old handles are stale) and warns once per revision
 ("mission menu too large"), while still stamping liveness so the heartbeat TTL does not
 fire on top. An older hook simply never sends the marker.
+
+The TTL itself is only as alive as the receive loop, so the loop fails closed too: an
+unexpected socket error kills the loop **and** invalidates the settled map immediately
+(same effects as a TTL expiry), reporting once through ``on_error``. Staleness is also
+evaluated on the datagram-received path — not just the silent receive tick — so a flood
+of invalid datagrams (which never stamp liveness) cannot starve the TTL. Listener death
+is terminal but noisy and fail-closed: no re-bind is attempted; restarting VAIVOX
+re-establishes the link.
 """
 
 from __future__ import annotations
@@ -147,8 +155,9 @@ class MissionMenuListener:
                 restored because ``ActionIndex`` values cannot cross DCS sessions safely.
             on_update: Optional callback invoked with the settled, unambiguous command count.
             on_error: Optional callback invoked when the listener cannot bind, when
-                heartbeat silence invalidates the settled map, or when the hook reports an
-                oversized (undeliverable) menu snapshot.
+                heartbeat silence invalidates the settled map, when the hook reports an
+                oversized (undeliverable) menu snapshot, or when the receive loop dies
+                on an unexpected socket error (terminal, fail-closed).
             debounce_seconds: Quiet window before a cumulative snapshot becomes authoritative.
             stale_after_seconds: Heartbeat silence beyond which the settled map is invalidated.
         """
@@ -247,11 +256,54 @@ class MissionMenuListener:
             except TimeoutError:  # socket.timeout: no datagram this tick, evaluate staleness
                 self._check_staleness()
                 continue
-            except OSError:
+            except OSError as error:
+                # ``stop()`` flips ``_running`` before closing the socket, so an OSError
+                # while still running is an unexpected loop death, not a requested stop.
+                if self._running:
+                    self._fail_listener(error)
                 break
             self._handle_datagram(data)
+            # A datagram flood faster than the receive tick (e.g. invalid payloads that
+            # never stamp liveness) must not starve the TTL, so staleness is evaluated
+            # on the receive path too, not only on the silent timeout tick.
+            self._check_staleness()
         with self._lock:
             self._listener_bound = False
+
+    def _fail_listener(self, error: OSError) -> None:
+        """Fail closed when the receive loop dies on an unexpected socket error.
+
+        A dead loop can no longer observe heartbeats, so the staleness TTL would never
+        fire again — keeping the settled map dispatchable would leave stale handles
+        live forever, exactly the misfire class the TTL exists to prevent. The map is
+        therefore invalidated immediately (same effects as a TTL expiry: handles
+        cleared, overlay emptied) and ``on_error`` is notified once. The death is
+        terminal but noisy: no re-bind is attempted; restarting VAIVOX re-establishes
+        the live menu link.
+
+        Args:
+            error: The socket error that killed the receive loop.
+        """
+        message = (
+            f"F10 menu listener stopped unexpectedly ({error}); "
+            "F10 index cleared — restart VAIVOX to restore the live DCS menu link"
+        )
+        with self._lock:
+            self._listener_bound = False
+            self._menu = {}
+            self._entries = ()
+            self._ambiguous_labels = ()
+            self._session_id = None
+            self._revision = None
+            self._current_aircraft = None
+            self._pending = None
+            self._overflow_warned = None
+            self._error = message
+        if self._commit_timer is not None:
+            self._commit_timer.cancel()
+        _LOGGER.warning("%s", message)
+        self._emit_error(message)
+        self._emit_notify(0)
 
     def _handle_datagram(self, data: bytes) -> None:
         """Invalidate stale handles, then stage or immediately commit a snapshot."""

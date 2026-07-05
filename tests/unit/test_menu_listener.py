@@ -3,8 +3,12 @@
 from __future__ import annotations
 
 import json
+import socket
 from pathlib import Path
 
+import pytest
+
+import vaivox.infrastructure.dcs.menu_listener as menu_listener_module
 from vaivox.infrastructure.dcs.menu_listener import (
     MENU_PROTOCOL_VERSION,
     MENU_STALE_AFTER_SECONDS,
@@ -475,6 +479,136 @@ def test_emit_callbacks_are_guarded() -> None:
 
     assert seen == [12]
     assert errors == ["bind failed"]
+
+
+class _ScriptedSocket:
+    """Socket double driving one deterministic ``_serve`` pass.
+
+    Script items are datagram bytes, exceptions to raise from ``recvfrom``, or callables
+    (invoked for their side effects/raise). When the last bytes item is popped, the
+    owning listener's loop flag is cleared so the pass ends cleanly after handling it.
+    """
+
+    def __init__(self, listener: MissionMenuListener, script: list[object]) -> None:
+        self._listener = listener
+        self._script = list(script)
+
+    def bind(self, _addr: object) -> None:
+        pass
+
+    def settimeout(self, _seconds: float) -> None:
+        pass
+
+    def close(self) -> None:
+        pass
+
+    def recvfrom(self, _bufsize: int) -> tuple[bytes, tuple[str, int]]:
+        item = self._script.pop(0)
+        if callable(item):
+            item = item()
+        if isinstance(item, BaseException):
+            raise item
+        assert isinstance(item, bytes)
+        if not self._script:
+            self._listener._running = False
+        return item, ("127.0.0.1", 5)
+
+
+class _SocketModuleStub:
+    """Replace the listener module's ``socket`` module with a fake-socket factory."""
+
+    AF_INET = socket.AF_INET
+    SOCK_DGRAM = socket.SOCK_DGRAM
+
+    def __init__(self, fake: _ScriptedSocket) -> None:
+        self._fake = fake
+
+    def socket(self, *_args: object, **_kwargs: object) -> _ScriptedSocket:
+        return self._fake
+
+
+def _run_serve(
+    monkeypatch: pytest.MonkeyPatch, listener: MissionMenuListener, script: list[object]
+) -> None:
+    fake = _ScriptedSocket(listener, script)
+    monkeypatch.setattr(menu_listener_module, "socket", _SocketModuleStub(fake))
+    listener._running = True
+    listener._serve()
+
+
+def test_unexpected_recvfrom_error_invalidates_the_map_and_reports_once(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # A dead receive loop can never evaluate the TTL again, so it must fail closed
+    # immediately instead of leaving the last map dispatchable forever.
+    updates: list[int] = []
+    errors: list[str] = []
+    listener = MissionMenuListener(
+        port=0, debounce_seconds=0, on_update=updates.append, on_error=errors.append
+    )
+
+    _run_serve(
+        monkeypatch,
+        listener,
+        [_datagram([_entry("FLEX NORTH", 0)]), OSError("socket died")],
+    )
+
+    assert listener.get_menu() == {}
+    assert listener.get_entries() == ()
+    health = listener.get_health()
+    assert health.listener_bound is False
+    assert health.runtime_confirmed is False
+    assert health.session_id is None
+    assert health.revision is None
+    assert health.error is not None and "stopped unexpectedly" in health.error
+    assert updates == [1, 0]
+    assert len(errors) == 1 and "socket died" in errors[0]
+
+
+def test_requested_stop_socket_close_is_not_reported_as_a_failure(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # stop() flips _running before closing the socket; the resulting OSError is a
+    # normal shutdown, not a loop death.
+    errors: list[str] = []
+    listener = MissionMenuListener(port=0, debounce_seconds=0, on_error=errors.append)
+
+    def _close_during_stop() -> bytes:
+        listener._running = False
+        raise OSError("connection reset by stop()")
+
+    _run_serve(monkeypatch, listener, [_datagram([_entry("FLEX NORTH", 0)]), _close_during_stop])
+
+    assert errors == []
+    assert listener.get_health().error is None
+    assert listener.get_health().listener_bound is False
+    # The requested stop does not retro-invalidate state; a restart begins empty anyway.
+    assert listener.get_menu() == {"FLEX NORTH": 0}
+
+
+def test_invalid_datagram_flood_does_not_starve_the_ttl(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # Invalid datagrams never stamp liveness; arriving faster than the 1s receive tick
+    # they used to consume every iteration without a staleness evaluation.
+    updates: list[int] = []
+    errors: list[str] = []
+    listener = MissionMenuListener(
+        port=0, debounce_seconds=0, on_update=updates.append, on_error=errors.append
+    )
+    listener._handle_datagram(_datagram([_entry("FLEX NORTH", 0)]))
+    assert listener.get_menu() == {"FLEX NORTH": 0}
+    # Settled far in the past: time.monotonic() >= 0 guarantees the TTL has expired.
+    listener._last_datagram_monotonic = -2.0 * MENU_STALE_AFTER_SECONDS
+
+    garbage = b"not json at all"
+    _run_serve(monkeypatch, listener, [garbage, garbage, garbage])
+
+    assert listener.get_menu() == {}
+    assert listener.get_entries() == ()
+    assert listener.get_health().runtime_confirmed is False
+    assert len(errors) == 1 and "DCS menu link lost" in errors[0]
+    assert updates == [1, 0]
 
 
 def test_emit_callbacks_swallow_consumer_errors() -> None:

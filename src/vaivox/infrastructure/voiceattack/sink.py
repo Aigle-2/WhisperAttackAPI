@@ -55,8 +55,10 @@ _LOGGER = logging.getLogger(__name__)
 
 #: Default short read timeout (seconds) for the best-effort reply read (ADR-0006). Short by
 #: design: the plugin replies right after the match decision, so a real reply lands almost
-#: immediately and a missing/slow reply never adds perceptible latency to dispatch.
-_DEFAULT_READ_TIMEOUT_SECONDS = 0.5
+#: immediately and a missing/slow reply never adds perceptible latency to dispatch. Public:
+#: the composition root reverts an invalid ``voiceattack_read_timeout`` setting to this
+#: value (see :func:`vaivox.composition.resolve_voiceattack_read_timeout`).
+DEFAULT_READ_TIMEOUT_SECONDS = 0.5
 
 #: Default connect timeout (seconds). Without it, ``connect()`` uses the OS default —
 #: ~20 seconds on Windows for a firewalled/non-local host — which would block the PTT flow.
@@ -88,7 +90,7 @@ class VoiceAttackCommandSink:
         reporter: StatusReporter,
         *,
         await_result: bool = True,
-        read_timeout: float = _DEFAULT_READ_TIMEOUT_SECONDS,
+        read_timeout: float = DEFAULT_READ_TIMEOUT_SECONDS,
         connect_timeout: float = _DEFAULT_CONNECT_TIMEOUT_SECONDS,
     ) -> None:
         """Configure the VoiceAttack endpoint and the best-effort reply read.

@@ -35,6 +35,11 @@ _LOGGER = logging.getLogger(__name__)
 #: of the authoritative ``data.menuOther`` tree that VAICOM itself exports.
 _HOOK_VERSION = "v9"
 
+#: Suffix of the one-shot backup written next to the panel before the first rewrite.
+#: Never overwritten once present, so it preserves the pristine pre-hook panel for a
+#: manual restore even across later hook version bumps.
+_BACKUP_SUFFIX = ".vaivox-backup"
+
 #: Maximum wait for a newly started VAIVOX listener to receive the current DCS snapshot.
 _HEARTBEAT_SECONDS = 5
 
@@ -315,6 +320,12 @@ class DcsHookInstaller:
     def ensure_installed(self) -> str:
         """Idempotently (re)install the current hook block; return a status reason.
 
+        The panel is decoded **strictly**: any non-UTF-8 byte (a mod, a localized edit)
+        makes the self-heal fail loud without rewriting, instead of silently destroying
+        the un-decodable bytes. Before the first effective rewrite a one-shot backup of
+        the original panel is written next to it (``*.vaivox-backup``, never overwritten
+        once present) so a manual restore is always possible.
+
         Returns:
             ``"already current"`` (no change), ``"installed"`` (added fresh),
             ``"updated"`` (replaced an older/edited block), ``"panel not found"``, or
@@ -323,20 +334,67 @@ class DcsHookInstaller:
         if not self._panel_path.is_file():
             return "panel not found"
         try:
-            original = self._panel_path.read_text(encoding="utf-8", errors="ignore")
+            raw = self._panel_path.read_bytes()
         except OSError as error:
             return f"error: {error}"
+        try:
+            decoded = raw.decode("utf-8")
+        except UnicodeDecodeError as error:
+            # Rewriting would destroy the bytes we cannot decode; fail loud and leave the
+            # panel (and any previously deployed hook block) exactly as it is.
+            _LOGGER.error(
+                "DCS panel %s is not valid UTF-8 (%s); refusing to rewrite it — the F10 "
+                "hook was NOT (re)installed. Fix or restore the panel file manually.",
+                self._panel_path,
+                error,
+            )
+            return f"error: panel is not valid UTF-8 ({error}); not rewritten"
+        # Mirror the universal-newline translation ``read_text`` used to apply, so a panel
+        # ``write_text`` rewrote with OS line endings still compares "already current".
+        original = decoded.replace("\r\n", "\n").replace("\r", "\n")
 
         had_block = "VAIVOX_F10_HOOK" in original
         base_content = _BLOCK_RE.sub("", original).rstrip("\n")
         desired = f"{base_content}\n\n{render_hook(self._port)}\n"
         if desired == original:
             return "already current"
+        backup_error = self._ensure_backup(raw)
+        if backup_error is not None:
+            return backup_error
         try:
             self._panel_path.write_text(desired, encoding="utf-8")
         except OSError as error:
             return f"error: {error}"
         return "updated" if had_block else "installed"
+
+    def _ensure_backup(self, original_bytes: bytes) -> str | None:
+        """Write the one-shot pre-rewrite backup; return an error reason or ``None``.
+
+        The backup is only created when absent — the first one preserves the pristine
+        pre-hook panel and later rewrites (version bumps, port changes) never touch it.
+        A backup failure aborts the rewrite (the caller returns the reason) because
+        rewriting without a restorable original defeats the backup's purpose.
+
+        Args:
+            original_bytes: The exact current panel bytes to preserve.
+
+        Returns:
+            ``None`` when the backup exists or was written, else an ``"error: ..."``
+            status string for :meth:`ensure_installed` to return.
+        """
+        backup_path = self._panel_path.with_name(self._panel_path.name + _BACKUP_SUFFIX)
+        if backup_path.exists():
+            return None
+        try:
+            backup_path.write_bytes(original_bytes)
+        except OSError as error:
+            _LOGGER.error(
+                "Could not write the panel backup %s (%s); the panel was NOT rewritten.",
+                backup_path,
+                error,
+            )
+            return f"error: backup failed ({error}); panel not rewritten"
+        return None
 
 
 def discover_panel_path(dcs_install_dir: str | None) -> Path | None:

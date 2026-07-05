@@ -22,7 +22,11 @@ from vaivox.domain.commands.model import (
 )
 from vaivox.domain.reconciliation.snapper import DEFAULT_HIGH, DEFAULT_LOW, DEFAULT_MARGIN
 
-_PUNCTUATION = re.compile(r"[^\w\s]", flags=re.UNICODE)
+# ``\w`` keeps the underscore, but STT never produces one, so a mission menu label
+# like ``FARP_ALPHA`` must tokenize as two words ("farp alpha") to be reachable by
+# voice. Treat ``_`` as a separator (replaced by a space, never deleted).
+_PUNCTUATION = re.compile(r"[^\w\s]|_", flags=re.UNICODE)
+_KIND_PRIORITY = (DispatchTargetKind.VAICOM_F10_ACTION, DispatchTargetKind.VOICEATTACK)
 _CALLSIGN_PREFIXES = (
     ("set", "call", "sign"),
     ("set", "callsign"),
@@ -59,9 +63,10 @@ class CommandSurfaceResolver:
     """Resolve text against a frozen command-surface index.
 
     Exact matches are resolved before fuzzy matches, with active mission F10 actions
-    taking priority over static VoiceAttack commands; when every exact F10 candidate is
-    unavailable, an exact available VoiceAttack command sharing the phrase wins instead
-    of a terminal rejection. Multi-token F10 labels may also
+    taking priority over static VoiceAttack commands; when every F10 candidate is
+    unavailable, an available VoiceAttack command sharing the phrase wins instead of a
+    terminal rejection — in the exact, embedded, and fuzzy phases alike (rejection stays
+    terminal only when no available alternative exists). Multi-token F10 labels may also
     resolve through the anchored ``set call sign <label>`` grammar or when embedded
     contiguously in a longer radio call; the most specific unique label wins. Fuzzy matches
     use the same conservative high/low/margin thresholds as phrase snap, and abstain when
@@ -121,11 +126,19 @@ class CommandSurfaceResolver:
         if not scored:
             return CommandResolution(CommandResolutionDecision.RAW)
 
-        for kind in (DispatchTargetKind.VAICOM_F10_ACTION, DispatchTargetKind.VOICEATTACK):
+        for position, kind in enumerate(_KIND_PRIORITY):
             best = _best_for_kind(scored, kind)
             if best is None or best.score < self._high:
                 continue
-            runner_up = _runner_up_score(scored, best.surface.id)
+            if not best.surface.available and _available_fallthrough(
+                scored, _normalize(best.matched_alias), _KIND_PRIORITY[position + 1 :]
+            ):
+                # A stale unavailable mission action must not mask a live
+                # lower-priority candidate answering to the same phrase (same
+                # fall-through as the exact phase). Without such an alternative,
+                # the unavailable surface still rejects below (fail-closed for F10).
+                continue
+            runner_up = _runner_up_score(scored, best)
             if best.score - runner_up < self._margin:
                 return CommandResolution(
                     CommandResolutionDecision.ABSTAINED,
@@ -160,13 +173,16 @@ class CommandSurfaceResolver:
         return matches
 
     def _resolve_exact(self, matches: Sequence[_SurfaceScore]) -> CommandResolution:
-        kinds = (DispatchTargetKind.VAICOM_F10_ACTION, DispatchTargetKind.VOICEATTACK)
-        for position, kind in enumerate(kinds):
+        for position, kind in enumerate(_KIND_PRIORITY):
             same_kind = [match for match in matches if _target_kind(match.surface) is kind]
             if not same_kind:
                 continue
             available = [match for match in same_kind if match.surface.available]
-            if not available and _has_available_exact(matches, kinds[position + 1 :]):
+            if not available and _available_fallthrough(
+                matches,
+                _normalize(same_kind[0].matched_alias),
+                _KIND_PRIORITY[position + 1 :],
+            ):
                 # A stale unavailable mission action must not shadow a live exact
                 # match of a lower-priority kind (e.g. a static VoiceAttack command
                 # sharing the same alias). Without such an alternative, the
@@ -277,6 +293,10 @@ class CommandSurfaceResolver:
                 matched_alias=best.matched_alias,
                 score=100.0,
             )
+        if not best.surface.available:
+            fallthrough = _static_homonym_fallthrough(self._surfaces, best)
+            if fallthrough is not None:
+                return fallthrough
         return _resolved_or_rejected(best)
 
     def _score_surfaces(self, query: str) -> tuple[_SurfaceScore, ...]:
@@ -313,19 +333,84 @@ def _best_for_kind(
     return None
 
 
-def _has_available_exact(
-    matches: Sequence[_SurfaceScore], kinds: Sequence[DispatchTargetKind]
-) -> bool:
-    """Return whether any exact match of one of ``kinds`` is currently available."""
-    return any(
-        match.surface.available and _target_kind(match.surface) in kinds for match in matches
-    )
+def _available_fallthrough(
+    candidates: Sequence[_SurfaceScore],
+    phrase: str,
+    kinds: Sequence[DispatchTargetKind],
+) -> list[_SurfaceScore]:
+    """Return the available candidates of ``kinds`` answering to the same ``phrase``.
+
+    This is the shared fall-through predicate of the exact, embedded, and fuzzy phases
+    (ADR-0012): a stale unavailable mission action must not shadow a live surface
+    sharing the spoken phrase. An empty result keeps the F10 rejection terminal
+    (fail-closed).
+
+    Args:
+        candidates: Candidate scores to search (each already carries its matched alias).
+        phrase: The normalized phrase the unavailable best candidate matched.
+        kinds: Lower-priority dispatch kinds eligible as a fall-through target.
+
+    Returns:
+        The available candidates of one of ``kinds`` whose matched alias normalizes to
+        ``phrase``, in candidate order.
+    """
+    return [
+        candidate
+        for candidate in candidates
+        if candidate.surface.available
+        and _target_kind(candidate.surface) in kinds
+        and _normalize(candidate.matched_alias) == phrase
+    ]
 
 
-def _runner_up_score(scored: Sequence[_SurfaceScore], best_id: str) -> float:
+def _static_homonym_fallthrough(
+    surfaces: Sequence[CommandSurface], match: _SurfaceScore
+) -> CommandResolution | None:
+    """Resolve an unavailable F10 match to an available static homonym, if any.
+
+    Mirrors the exact-phase fall-through for the embedded phase: the embedded candidate
+    pool only ever contains F10 surfaces, so the available static VoiceAttack homonyms
+    are looked up in the full surface index instead.
+
+    Args:
+        surfaces: The frozen command-surface index.
+        match: The unique most-specific embedded match, known to be unavailable.
+
+    Returns:
+        The fall-through resolution (resolved, or abstained on ambiguous homonyms), or
+        ``None`` when no available alternative exists so the caller keeps the
+        fail-closed terminal rejection.
+    """
+    phrase = _normalize(match.matched_alias)
+    candidates = [
+        _SurfaceScore(surface, alias, 100.0)
+        for surface in surfaces
+        for alias in surface.all_phrases()
+    ]
+    homonyms = _available_fallthrough(candidates, phrase, (DispatchTargetKind.VOICEATTACK,))
+    if not homonyms:
+        return None
+    best = homonyms[0]
+    if len({homonym.surface.id for homonym in homonyms}) > 1:
+        return CommandResolution(
+            CommandResolutionDecision.ABSTAINED,
+            surface=best.surface,
+            matched_alias=best.matched_alias,
+            score=100.0,
+        )
+    return _resolved_or_rejected(best)
+
+
+def _runner_up_score(scored: Sequence[_SurfaceScore], best: _SurfaceScore) -> float:
+    best_phrase = _normalize(best.matched_alias)
     for item in scored:
-        if item.surface.id != best_id:
-            return item.score
+        if item.surface.id == best.surface.id:
+            continue
+        if not item.surface.available and _normalize(item.matched_alias) == best_phrase:
+            # An unavailable homonym cannot dispatch; it must not force an abstention
+            # against the live surface carrying the same phrase.
+            continue
+        return item.score
     return 0.0
 
 

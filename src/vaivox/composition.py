@@ -8,6 +8,7 @@ keeping the inner layers free of wiring concerns.
 from __future__ import annotations
 
 import logging
+import math
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from threading import Event, Lock
@@ -91,7 +92,10 @@ from vaivox.infrastructure.voiceattack.dispatcher import TypedCommandDispatcher
 from vaivox.infrastructure.voiceattack.dynamic_patterns import (
     VoiceAttackDynamicCommandMatcher,
 )
-from vaivox.infrastructure.voiceattack.sink import VoiceAttackCommandSink
+from vaivox.infrastructure.voiceattack.sink import (
+    DEFAULT_READ_TIMEOUT_SECONDS,
+    VoiceAttackCommandSink,
+)
 from vaivox.infrastructure.voiceattack.vaicom_f10_sink import UdpVaicomF10ActionSink
 
 _LOGGER = logging.getLogger(__name__)
@@ -239,7 +243,7 @@ def build(
         config.get_voiceattack_port(),
         reporter,
         await_result=config.get_bool_setting("voiceattack_await_result", True),
-        read_timeout=config.get_float_setting("voiceattack_read_timeout", 0.5),
+        read_timeout=resolve_voiceattack_read_timeout(config, reporter),
     )
     vaicom_f10_sink = UdpVaicomF10ActionSink(
         config.get_vaicom_f10_host(),
@@ -519,6 +523,44 @@ def build_telemetry_sink(config: VaivoxConfiguration) -> TelemetrySink:
     if config.get_bool_setting("telemetry_enabled", True):
         return JsonlTelemetrySink(config.app_data_location)
     return NullTelemetrySink()
+
+
+def resolve_voiceattack_read_timeout(
+    config: VaivoxConfiguration,
+    reporter: StatusReporter | None = None,
+) -> float:
+    """Resolve ``voiceattack_read_timeout`` with a validity guard (ADR-0006).
+
+    The reply-read deadline in :class:`~vaivox.infrastructure.voiceattack.sink.\
+VoiceAttackCommandSink` is derived from this value (``read_timeout * 3`` overall), so a
+    non-positive or non-finite setting would make the deadline expire before the first
+    ``recv`` — every plugin reply would silently degrade to an *unknown* match, defeating
+    the return channel without any visible symptom. Like
+    :func:`resolve_snap_thresholds`, an invalid value therefore reverts **loudly** to the
+    default instead of being wired through. The setting is read once at build time (the
+    sink is not rebuilt on a settings hot-reload), so this guard covers the only path.
+
+    Args:
+        config: The effective application configuration.
+        reporter: Optional status reporter to surface the warning to the operator; the
+            warning is always logged.
+
+    Returns:
+        The configured timeout (seconds) when it is finite and strictly positive,
+        otherwise the sink default.
+    """
+    value = config.get_float_setting("voiceattack_read_timeout", DEFAULT_READ_TIMEOUT_SECONDS)
+    if not math.isfinite(value) or value <= 0.0:
+        message = (
+            f"Invalid voiceattack_read_timeout ({value}): must be a finite number > 0, or "
+            f"every VoiceAttack reply would silently read as an unknown match. Using the "
+            f"default ({DEFAULT_READ_TIMEOUT_SECONDS}s)."
+        )
+        _LOGGER.warning(message)
+        if reporter is not None:
+            reporter.report(message, StatusLevel.WARNING)
+        return DEFAULT_READ_TIMEOUT_SECONDS
+    return value
 
 
 def resolve_snap_thresholds(

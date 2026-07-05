@@ -134,10 +134,11 @@ but never anything that does I/O (sockets, files, mic, network, UI).
     whole utterance, except for the exact anchored grammar `Set call sign|callsign <label>`,
     which may select a unique nonnumeric live F10 label (`Set call sign Chaos` → `Chaos`).
     This does not admit trailing composite digits, so `DREAM 7` wins inside a clearance call
-    and an embedded `7` cannot hijack it. In the exact phase an **unavailable** F10 surface
-    no longer shadows a same-name exact static command — the resolver falls through to the
-    available VoiceAttack match; REJECTED stays terminal only when no alternative exists
-    (F10 fail-closed intact).
+    and an embedded `7` cannot hijack it. In the exact, embedded, and fuzzy phases alike an
+    **unavailable** F10 surface no longer shadows a same-name available static command — the
+    resolver falls through to the available VoiceAttack match (and an unavailable homonym no
+    longer forces a fuzzy abstention against the live surface); REJECTED stays terminal only
+    when no alternative exists (F10 fail-closed intact).
     Static commands dispatch their command name through the
     VoiceAttack sink; live F10 surfaces fire DCS `missionCommands.doAction(ActionIndex)` over
     a UDP datagram (`UdpVaicomF10ActionSink` → `127.0.0.1:33491`, settings
@@ -155,7 +156,12 @@ but never anything that does I/O (sockets, files, mic, network, UI).
     the duplicate revision without invalidating its handles. The heartbeat also carries a
     **TTL**: no hook datagram for >12.5s (2.5× the 5s interval) invalidates the live map —
     handles cleared, overlay emptied, "DCS menu link lost" warned once — and a resumed
-    heartbeat re-establishes the handshake without a restart. An oversized menu snapshot
+    heartbeat re-establishes the handshake without a restart. The receive loop itself is
+    **fail-closed**: an unexpected socket error kills the loop *and* immediately invalidates
+    the settled map (same effects as a TTL expiry), reported once via `on_error` — listener
+    death is terminal but noisy (no re-bind; restarting VAIVOX re-establishes the link).
+    Staleness is also evaluated on every received datagram, so an invalid-datagram flood
+    cannot starve the TTL. An oversized menu snapshot
     (payload > one UDP datagram) makes the hook (v9) send an explicit **overflow marker**
     instead, so the listener warns "DCS mission menu too large: N bytes / M entries" and
     fails closed rather than staying silent. The listener debounces changed
@@ -171,7 +177,13 @@ but never anything that does I/O (sockets, files, mic, network, UI).
     patterns like `[Set;Select] TACAN [channel] [0..9] [0..9]`, but only resolves
     **structural exact matches** — every utterance token consumed in profile order,
     contiguous literal coverage, every slot value actually spoken (never defaulted) —
-    anything partial falls through to the domain resolver/snapper; it carries its own eval
+    anything partial falls through to the domain resolver/snapper. It decorates **only
+    surfaces whose dispatch target is a static `VoiceAttackCommand`** — a bracketed
+    mission-F10 label (e.g. `SMOKE [RED]`) is never rewritten into a VoiceAttack dispatch;
+    it falls through so the typed F10 path and its availability fail-closed stay in
+    charge — and a strict rank tie between structurally complete matches that would
+    dispatch *different* concrete commands abstains to the delegate instead of picking
+    the first by index order; it carries its own eval
     gate (`tests/eval/test_voiceattack_dynamic_eval.py`, `wrong_match == 0`). When no
     surface resolves, the legacy snapper picks a static `VoiceAttackCommand`. The earlier "F10 via a VoiceAttack `Action …` alias" amendment was
     a dead end and is removed. Transport confirmed live (`actionsequence:[0]` fired

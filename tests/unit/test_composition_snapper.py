@@ -1,6 +1,8 @@
-"""Tests for phrase-snapper configuration in the composition root."""
+"""Tests for setting resolution (snapper, sink timeout) in the composition root."""
 
 from __future__ import annotations
+
+import pytest
 
 from vaivox.composition import (
     _core_command_entries,
@@ -9,6 +11,7 @@ from vaivox.composition import (
     _voiceattack_surfaces,
     build_phrase_snapper,
     resolve_snap_thresholds,
+    resolve_voiceattack_read_timeout,
 )
 from vaivox.domain.reconciliation.snapper import (
     DEFAULT_HIGH,
@@ -122,6 +125,36 @@ def test_inverted_snap_band_falls_back_on_hot_reload(tmp_path) -> None:
     # abstain band is intact rather than erased by snap_low=99.
     assert snapper.snap(command).decision is SnapDecision.ABSTAINED
     assert any("snap_low" in message for message, _ in reporter.lines)
+
+
+def test_resolve_voiceattack_read_timeout_keeps_a_valid_configured_value(tmp_path) -> None:
+    config = _config_with_settings(tmp_path, "voiceattack_read_timeout=0.25\n")
+    reporter = FakeReporter()
+
+    assert resolve_voiceattack_read_timeout(config, reporter) == 0.25
+    assert reporter.lines == []  # a valid value resolves silently
+
+
+def test_resolve_voiceattack_read_timeout_defaults_when_unset(tmp_path) -> None:
+    config = _config_with_settings(tmp_path, "")
+
+    assert resolve_voiceattack_read_timeout(config) == 0.5
+
+
+@pytest.mark.parametrize("bad_value", ["0", "-1.5", "nan", "inf", "-inf"])
+def test_resolve_voiceattack_read_timeout_reverts_invalid_values_with_a_warning(
+    tmp_path, bad_value
+) -> None:
+    # A read_timeout <= 0 (or non-finite) makes the reply deadline (read_timeout * 3)
+    # expire before the first recv: every match would silently degrade to unknown-parity.
+    # Like resolve_snap_thresholds, the invalid value reverts LOUDLY to the default.
+    config = _config_with_settings(tmp_path, f"voiceattack_read_timeout={bad_value}\n")
+    reporter = FakeReporter()
+
+    assert resolve_voiceattack_read_timeout(config, reporter) == 0.5
+    assert len(reporter.lines) == 1
+    message, _level = reporter.lines[0]
+    assert "voiceattack_read_timeout" in message
 
 
 def test_phrase_index_merge_keeps_permanent_and_mission_entries_distinct() -> None:

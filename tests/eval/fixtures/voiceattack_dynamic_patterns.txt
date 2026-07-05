@@ -1,4 +1,16 @@
 # Frozen VoiceAttack dynamic profile patterns for the dynamic-matcher eval (ADR-0008).
 # Reproducibility requires this never change implicitly.
+# A line may carry an optional aircraft scope prefix "SCOPE::pattern": the surface is
+# built with that scope, so it only matches when the case's "aircraft" field agrees
+# (any other known aircraft excludes it outright, _aircraft_priority == -1).
 [WSO; Wizzo; Boots;] [Set; Select] TACAN [channel] [zero;0;1] [0..9] [0..9] [X-ray; Yankee]
 [WSO; Wizzo; Boots;] Radar Focus Target [1..20]
+# Aircraft-scoped pattern: F-4E only.
+F-4E::[WSO; Wizzo; Boots;] Pave Spike Code [1..8] [1..8] [1..8]
+# Full phonetic-alphabet letter slot.
+Select Waypoint [Alpha;Bravo;Charlie;Delta;Echo;Foxtrot;Golf;Hotel;India;Juliet;Kilo;Lima;Mike;November;Oscar;Papa;Quebec;Romeo;Sierra;Tango;Uniform;Victor;Whiskey;X-Ray;Yankee;Zulu]
+# Deliberate equal-rank overlap pair: both structurally match "deploy flaps full" with
+# equal rank but different concrete commands -> the matcher must abstain (tie), never
+# pick the first by index order.
+Deploy Flaps [Full;Half]
+Deploy flaps [FULL;HALF]

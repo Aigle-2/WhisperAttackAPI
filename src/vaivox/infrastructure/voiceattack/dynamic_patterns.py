@@ -11,7 +11,12 @@ Safety contract (ADR-0008/ADR-0011): only a *complete, ordered* utterance may re
 dynamic pattern — every input token must be consumed by the pattern's elements in profile
 order, required slots must be spoken (a slot value is never defaulted), and no unmatched
 tokens are tolerated. Anything partial or garbled falls through to the delegate resolver
-so the conservative three-band abstain discipline stays in charge.
+so the conservative three-band abstain discipline stays in charge. Two further guards
+keep the decorator honest: only surfaces whose dispatch target is a static
+``VoiceAttackCommand`` are treated as profile patterns (a bracketed mission-F10 label is
+never rewritten into a VoiceAttack dispatch — it falls through so the typed F10 path and
+its availability fail-closed stay in charge), and a strict rank tie between matches that
+would dispatch *different* concrete commands abstains instead of picking the first.
 """
 
 from __future__ import annotations
@@ -29,7 +34,10 @@ from vaivox.domain.commands.model import (
 )
 
 _BRACKET_RE = re.compile(r"\[([^\[\]]*)\]")
-_PUNCTUATION = re.compile(r"[^\w\s]", flags=re.UNICODE)
+# ``\w`` keeps the underscore, but STT never produces one, so a pattern word like
+# ``TACAN_CHANNEL`` must tokenize the same as the spoken "tacan channel". Treat ``_``
+# as a separator (replaced by a space, never deleted) — mirrors the resolver tokenizer.
+_PUNCTUATION = re.compile(r"[^\w\s]|_", flags=re.UNICODE)
 _RANGE_RE = re.compile(r"^(\d+)\s*\.\.\s*(\d+)$")
 _DIGIT_WORDS = {
     "zero": "0",
@@ -297,13 +305,21 @@ def _best_dynamic_match(
     matches = [
         match
         for surface in surfaces
-        if _is_dynamic_pattern(surface.label)
+        if isinstance(surface.dispatch_target, VoiceAttackCommand)
+        and _is_dynamic_pattern(surface.label)
         for match in [_match_pattern(text, surface, current_aircraft)]
         if match is not None
     ]
     if not matches:
         return None
-    return max(matches, key=lambda match: match.rank)
+    best = max(matches, key=lambda match: match.rank)
+    tied_commands = {match.command_text for match in matches if match.rank == best.rank}
+    if len(tied_commands) > 1:
+        # Two structurally complete matches of strictly equal rank would dispatch
+        # different concrete commands: abstain (fall through to the delegate) rather
+        # than picking the first by index order (runner-up-margin discipline, ADR-0011).
+        return None
+    return best
 
 
 def _match_pattern(

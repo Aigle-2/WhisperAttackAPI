@@ -1,9 +1,11 @@
 using System;
 using System.Globalization;
+using System.IO;
 using System.Net;
 using System.Net.Sockets;
 using System.Reflection;
 using System.Text;
+using System.Threading;
 using System.Threading.Tasks;
 
 namespace VaivoxServerCommand
@@ -33,6 +35,133 @@ namespace VaivoxServerCommand
     {
         bool Exists(string text);
         void Execute(string text);
+    }
+
+    /// <summary>
+    /// State of <see cref="CommandLineAccumulator"/> after feeding a chunk.
+    /// </summary>
+    public enum AccumulationState
+    {
+        /// <summary>No terminator yet and under the cap — the caller may keep reading.</summary>
+        NeedMore,
+
+        /// <summary>A newline arrived and the framed line fits the cap — the message is complete.</summary>
+        Complete,
+
+        /// <summary>The hard byte cap was exceeded — close the connection without executing.</summary>
+        Overflowed,
+    }
+
+    /// <summary>
+    /// Pure, socket-free assembly of one inbound command from TCP chunks — unit-tested in
+    /// plugin/VaivoxVAPlugin.Tests, no network involved. Raw bytes are accumulated and only
+    /// decoded to UTF-8 once, at the end, so a multi-byte character split across a chunk
+    /// boundary is reassembled intact. Framing rules:
+    /// <list type="bullet">
+    /// <item>a newline terminates the message (bytes after the first LF are ignored);</item>
+    /// <item>the VAIVOX sink's actual framing sends NO newline — the network loop decides
+    /// completion (EOF, or no more buffered bytes) and then calls <see cref="GetText"/>;</item>
+    /// <item>a message exceeding the byte cap is an overflow — the caller must close the
+    /// connection without executing anything.</item>
+    /// </list>
+    /// </summary>
+    public sealed class CommandLineAccumulator
+    {
+        /// <summary>
+        /// Hard cap on one inbound command, in bytes. Far above any real command text, but
+        /// small enough that a flooding client is cut off almost immediately.
+        /// </summary>
+        public const int DefaultMaxBytes = 8 * 1024;
+
+        private readonly MemoryStream _buffer = new MemoryStream();
+        private readonly int _maxBytes;
+
+        public CommandLineAccumulator()
+            : this(DefaultMaxBytes)
+        {
+        }
+
+        public CommandLineAccumulator(int maxBytes)
+        {
+            if (maxBytes <= 0)
+            {
+                throw new ArgumentOutOfRangeException(nameof(maxBytes));
+            }
+
+            _maxBytes = maxBytes;
+        }
+
+        /// <summary>
+        /// Append <paramref name="count"/> bytes of <paramref name="chunk"/> and report
+        /// whether the message is complete, still growing, or over the cap. A line that
+        /// terminates within the cap wins over the raw-size check, so a newline arriving in
+        /// the very chunk that crosses the cap still completes when the framed content fits.
+        /// </summary>
+        public AccumulationState Feed(byte[] chunk, int count)
+        {
+            if (chunk == null)
+            {
+                throw new ArgumentNullException(nameof(chunk));
+            }
+
+            if (count < 0 || count > chunk.Length)
+            {
+                throw new ArgumentOutOfRangeException(nameof(count));
+            }
+
+            _buffer.Write(chunk, 0, count);
+
+            int newlineIndex = IndexOfNewline();
+            if (newlineIndex >= 0)
+            {
+                // newlineIndex == framed content length (bytes before the LF).
+                return newlineIndex <= _maxBytes
+                    ? AccumulationState.Complete
+                    : AccumulationState.Overflowed;
+            }
+
+            return _buffer.Length > _maxBytes
+                ? AccumulationState.Overflowed
+                : AccumulationState.NeedMore;
+        }
+
+        /// <summary>
+        /// Decode the accumulated message: UTF-8 up to (and excluding) the first LF,
+        /// tolerating an optional preceding CR; the whole buffer verbatim when no newline
+        /// was received (the sink's actual framing). Decoding happens once, over the full
+        /// byte run, so multi-byte characters split across chunks come out intact.
+        /// </summary>
+        public string GetText()
+        {
+            byte[] bytes = _buffer.ToArray();
+            int end = Array.IndexOf(bytes, (byte)'\n');
+            if (end < 0)
+            {
+                end = bytes.Length;
+            }
+
+            if (end > 0 && bytes[end - 1] == (byte)'\r')
+            {
+                end--;
+            }
+
+            return Encoding.UTF8.GetString(bytes, 0, end);
+        }
+
+        private int IndexOfNewline()
+        {
+            byte[] raw = _buffer.GetBuffer();
+            int length = (int)_buffer.Length;
+            for (int i = 0; i < length; i++)
+            {
+                if (raw[i] == (byte)'\n')
+                {
+                    return i;
+                }
+            }
+
+            return -1;
+        }
     }
 
     public class VA_Plugin
@@ -337,6 +466,16 @@ namespace VaivoxServerCommand
             }
         }
 
+        /// <summary>
+        /// Per-connection deadline covering the whole read of one command. A local process
+        /// that connects to the listener port and never sends a complete command must not
+        /// wedge the serial handler forever (the accept loop handles one connection at a
+        /// time), so the connection is dropped — without executing — when this expires.
+        /// </summary>
+        private static readonly TimeSpan CommandReadDeadline = TimeSpan.FromSeconds(2);
+
+        private const int ReadChunkBytes = 1024;
+
         private static async Task StartCommandListener(dynamic vaProxy)
         {
             vaProxy.WriteToLog($"Starting VAIVOX listener on {ListenerPort}", "blue");
@@ -345,28 +484,116 @@ namespace VaivoxServerCommand
             {
                 _listener = new TcpListener(IPAddress.Loopback, ListenerPort);
                 _listener.Start();
-
-                vaProxy.WriteToLog("VAIVOX listener started", "blue");
-
-                while (_isRunning)
-                {
-                    try
-                    {
-                        await HandleVaivoxCommand(vaProxy, await _listener.AcceptTcpClientAsync());
-                    }
-                    catch (ObjectDisposedException) when (!_isRunning)
-                    {
-                        break;
-                    }
-                    catch (SocketException) when (!_isRunning)
-                    {
-                        break;
-                    }
-                }
             }
             catch (Exception ex)
             {
                 vaProxy.WriteToLog($"Error starting VAIVOX listener: {ex.Message}", "red");
+                return;
+            }
+
+            vaProxy.WriteToLog("VAIVOX listener started", "blue");
+
+            // The accept loop exits only on a requested stop (VA_Exit1). Per-connection
+            // failures and transient accept errors are logged and survived — one bad client
+            // must not kill the return channel for the rest of the VoiceAttack session.
+            //
+            // Handling stays SERIAL (one awaited connection at a time). The wire protocol
+            // is one connection per command with the one-line JSON match reply written on
+            // the SAME socket; that serial one-shot pairing is the anti-desync guarantee
+            // (a reply can never be attributed to the wrong command) — do not parallelize
+            // it and do not change the framing.
+            while (_isRunning)
+            {
+                TcpClient client = null;
+                try
+                {
+                    client = await _listener.AcceptTcpClientAsync();
+                }
+                catch (ObjectDisposedException)
+                {
+                    // Stop() (VA_Exit1) disposes the listener. If it somehow died while
+                    // running, accepting can never succeed again either — exit, loudly.
+                    if (_isRunning)
+                    {
+                        vaProxy.WriteToLog("VAIVOX listener socket closed; listener stopped", "red");
+                    }
+
+                    break;
+                }
+                catch (Exception ex)
+                {
+                    if (!_isRunning)
+                    {
+                        break;
+                    }
+
+                    // Transient accept failure while running: log, breathe, keep accepting.
+                    vaProxy.WriteToLog($"VAIVOX listener accept error: {ex.Message}", "red");
+                    await Task.Delay(250);
+                }
+
+                if (client == null)
+                {
+                    continue;
+                }
+
+                try
+                {
+                    await HandleVaivoxCommand(vaProxy, client);
+                }
+                catch (Exception ex)
+                {
+                    // HandleVaivoxCommand guards its own I/O; this is a last-resort net so
+                    // one poisoned connection cannot take down the accept loop.
+                    vaProxy.WriteToLog($"VAIVOX command handler error: {ex.Message}", "red");
+                }
+            }
+        }
+
+        /// <summary>
+        /// Read one command from <paramref name="stream"/> under
+        /// <see cref="CommandReadDeadline"/>. Returns the decoded command text, the empty
+        /// string for a clean zero-byte connection, or <c>null</c> on overflow (over the
+        /// <see cref="CommandLineAccumulator.DefaultMaxBytes"/> cap — the caller must close
+        /// without executing). Throws <see cref="OperationCanceledException"/> when the
+        /// deadline expires before a complete command arrives.
+        ///
+        /// Framing: a newline or EOF terminates the message, but the VAIVOX sink's actual
+        /// framing sends the whole command in ONE send with NO trailing newline and keeps
+        /// the socket open to read the reply on the same connection — so after each chunk,
+        /// when no more bytes are buffered (<see cref="NetworkStream.DataAvailable"/>), the
+        /// message is treated as complete. On loopback the sink's single send lands in the
+        /// receive buffer at once, so a command larger than one read chunk is reassembled
+        /// without adding latency to the common small-command case.
+        /// </summary>
+        private static async Task<string> ReadCommandMessage(NetworkStream stream)
+        {
+            CommandLineAccumulator accumulator = new CommandLineAccumulator();
+            byte[] chunk = new byte[ReadChunkBytes];
+
+            using (CancellationTokenSource deadline = new CancellationTokenSource(CommandReadDeadline))
+            {
+                while (true)
+                {
+                    int bytesRead = await stream.ReadAsync(
+                        chunk.AsMemory(0, chunk.Length), deadline.Token);
+                    if (bytesRead == 0)
+                    {
+                        // EOF: whatever arrived (possibly nothing) is the whole message.
+                        return accumulator.GetText();
+                    }
+
+                    AccumulationState state = accumulator.Feed(chunk, bytesRead);
+                    if (state == AccumulationState.Overflowed)
+                    {
+                        return null;
+                    }
+
+                    if (state == AccumulationState.Complete || !stream.DataAvailable)
+                    {
+                        return accumulator.GetText();
+                    }
+                }
             }
         }
 
@@ -374,14 +601,49 @@ namespace VaivoxServerCommand
         {
             await Task.Yield();
 
+            using (client)
             using (NetworkStream stream = client.GetStream())
             {
+                string receivedMessage;
                 try
                 {
-                    byte[] buffer = new byte[1024];
-                    int bytesRead = await stream.ReadAsync(buffer, 0, buffer.Length);
-                    string receivedMessage = Encoding.UTF8.GetString(buffer, 0, bytesRead);
+                    receivedMessage = await ReadCommandMessage(stream);
+                }
+                catch (OperationCanceledException)
+                {
+                    // Mute or dripping client: the per-connection deadline expired before a
+                    // complete command arrived. Drop the connection without executing so a
+                    // silent local connector can never block the channel until a
+                    // VoiceAttack restart.
+                    vaProxy.WriteToLog(
+                        $"VAIVOX command read timed out after {CommandReadDeadline.TotalSeconds:0.#}s; connection dropped",
+                        "orange");
+                    return;
+                }
+                catch (Exception ex)
+                {
+                    vaProxy.WriteToLog($"Error reading command: {ex.Message}", "red");
+                    return;
+                }
 
+                if (receivedMessage == null)
+                {
+                    // Over the hard cap: close without executing and without replying (the
+                    // VAIVOX sink treats EOF as unknown parity, never as a match).
+                    vaProxy.WriteToLog(
+                        $"VAIVOX command exceeded {CommandLineAccumulator.DefaultMaxBytes} bytes; connection dropped without executing",
+                        "orange");
+                    return;
+                }
+
+                if (receivedMessage.Length == 0)
+                {
+                    // Connected-then-closed peer (e.g. a port probe): nothing to match.
+                    return;
+                }
+
+                try
+                {
                     vaProxy.WriteToLog($"Received VAIVOX command: '{receivedMessage}'", "grey");
 
                     // ADR-0006 return channel: decide the match, reply on the SAME socket,
@@ -424,7 +686,7 @@ namespace VaivoxServerCommand
                 }
                 catch (Exception ex)
                 {
-                    vaProxy.WriteToLog($"Error reading command: {ex.Message}", "red");
+                    vaProxy.WriteToLog($"Error handling command: {ex.Message}", "red");
                 }
             }
         }

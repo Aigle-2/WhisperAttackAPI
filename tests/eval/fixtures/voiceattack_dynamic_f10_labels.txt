@@ -1,0 +1,6 @@
+# Frozen mission-F10 menu labels for the dynamic-matcher eval (ADR-0008).
+# These build CommandSurfaces with a typed VaicomF10Action dispatch target: a bracketed
+# F10 label must NEVER be hijacked by the VoiceAttack dynamic-pattern matcher — it falls
+# through to the delegate resolver and keeps its typed F10 target.
+SMOKE [RED]
+[ADMIN] Options

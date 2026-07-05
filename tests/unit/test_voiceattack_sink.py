@@ -133,6 +133,28 @@ def test_send_surfaces_resolved_command_when_it_differs():
     )
 
 
+def test_send_with_tiny_valid_read_timeout_keeps_the_return_channel_functional():
+    # Task 4 (settings guard): a tiny but strictly positive read_timeout is VALID — the
+    # composition only reverts <= 0 / non-finite values. The prompt reply from the plugin
+    # (sent right after the match decision) must still be read and parsed within it, so
+    # calibrating the timeout down never silently disables the return channel.
+    def handler(conn, _received):
+        conn.sendall(protocol.build_reply(True, "go"))
+
+    server = _OneShotServer(handler)
+    reporter = FakeReporter()
+    sink = VoiceAttackCommandSink(server.host, server.port, reporter, read_timeout=0.05)
+    try:
+        outcome = sink.send("go")
+    finally:
+        server.close()
+
+    assert outcome == CommandDelivery(
+        delivered=True, match=MatchOutcome(matched=True, resolved_command="go")
+    )
+    assert any("VoiceAttack matched: go" in message for message in reporter.messages())
+
+
 def test_send_against_plugin_that_closes_without_replying_is_unknown():
     # A pre-return-channel plugin reads the command and closes -> EOF -> unknown (parity).
     server = _OneShotServer(lambda conn, received: None)

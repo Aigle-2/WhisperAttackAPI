@@ -100,6 +100,79 @@ def test_install_then_idempotent_no_churn(tmp_path: Path) -> None:
     assert "-- stock panel" in after_first  # stock content preserved
 
 
+def test_non_utf8_panel_is_never_rewritten(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    """A mod/localized panel with non-UTF-8 bytes fails loud instead of being destroyed."""
+    panel = tmp_path / "RadioCommandDialogsPanel.lua"
+    corrupted = _STOCK.encode("utf-8") + b"-- accent\xe9 latin-1 comment\n"
+    panel.write_bytes(corrupted)
+
+    with caplog.at_level("ERROR"):
+        result = DcsHookInstaller(panel, 33493).ensure_installed()
+
+    assert result.startswith("error:")
+    assert "not valid UTF-8" in result
+    assert panel.read_bytes() == corrupted  # byte-for-byte untouched
+    assert not (tmp_path / "RadioCommandDialogsPanel.lua.vaivox-backup").exists()
+    assert any("not valid UTF-8" in record.message for record in caplog.records)
+
+
+def test_first_rewrite_creates_a_backup_of_the_pristine_panel(tmp_path: Path) -> None:
+    panel = _panel(tmp_path)
+    backup = tmp_path / "RadioCommandDialogsPanel.lua.vaivox-backup"
+
+    assert DcsHookInstaller(panel, 33493).ensure_installed() == "installed"
+
+    assert backup.read_text(encoding="utf-8") == _STOCK  # pristine pre-hook content
+
+
+def test_backup_is_not_overwritten_by_a_later_rewrite(tmp_path: Path) -> None:
+    """A version/port bump rewrites the panel but keeps the original one-shot backup."""
+    panel = _panel(tmp_path)
+    backup = tmp_path / "RadioCommandDialogsPanel.lua.vaivox-backup"
+    DcsHookInstaller(panel, 33493).ensure_installed()
+    assert backup.read_text(encoding="utf-8") == _STOCK
+
+    assert DcsHookInstaller(panel, 40000).ensure_installed() == "updated"
+
+    assert backup.read_text(encoding="utf-8") == _STOCK  # still the pristine original
+
+
+def test_backup_write_failure_aborts_the_rewrite(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """No restorable backup means no rewrite — the panel is left byte-for-byte intact."""
+    panel = _panel(tmp_path)
+    original = panel.read_bytes()
+    real_write_bytes = Path.write_bytes
+
+    def _fail_backup_write(self: Path, data: bytes) -> int:
+        if self.name.endswith(".vaivox-backup"):
+            raise OSError("disk full")
+        return real_write_bytes(self, data)
+
+    monkeypatch.setattr(Path, "write_bytes", _fail_backup_write)
+
+    result = DcsHookInstaller(panel, 33493).ensure_installed()
+
+    assert result.startswith("error: backup failed")
+    assert panel.read_bytes() == original
+
+
+def test_already_current_makes_no_backup(tmp_path: Path) -> None:
+    """The idempotent no-op path never rewrites and never (re)creates a backup."""
+    panel = _panel(tmp_path)
+    backup = tmp_path / "RadioCommandDialogsPanel.lua.vaivox-backup"
+    installer = DcsHookInstaller(panel, 33493)
+    installer.ensure_installed()
+    backup.unlink()  # simulate a startup where the backup is gone but the hook is current
+
+    assert installer.ensure_installed() == "already current"
+
+    assert not backup.exists()  # no redundant backup churn on every startup
+
+
 def test_panel_not_found(tmp_path: Path) -> None:
     assert DcsHookInstaller(tmp_path / "missing.lua", 33493).ensure_installed() == "panel not found"
 

@@ -3,8 +3,10 @@
 from __future__ import annotations
 
 from vaivox.domain.commands.model import (
+    CommandResolution,
     CommandResolutionDecision,
     CommandSurface,
+    VaicomF10Action,
     VoiceAttackCommand,
 )
 from vaivox.domain.commands.resolver import CommandSurfaceResolver
@@ -24,6 +26,35 @@ def _surface(pattern: str, *, scope: str = "global") -> CommandSurface:
         scope=scope,
         dispatch_target=VoiceAttackCommand(pattern),
     )
+
+
+def _f10_surface(label: str, *, available: bool = True) -> CommandSurface:
+    return CommandSurface(
+        id=f"mission_f10:{label.casefold()}",
+        label=label,
+        aliases=(),
+        source="mission_f10",
+        scope="mission",
+        dispatch_target=VaicomF10Action(identifier=f"Action {label}", label=label, action_index=3),
+        available=available,
+        unavailable_reason=None if available else "DCS menu link lost",
+    )
+
+
+class _RecordingDelegate:
+    """Fake delegate resolver that records every fall-through call."""
+
+    def __init__(self, surfaces: list[CommandSurface]) -> None:
+        self._surfaces = tuple(surfaces)
+        self.calls: list[str] = []
+
+    @property
+    def surfaces(self) -> tuple[CommandSurface, ...]:
+        return self._surfaces
+
+    def resolve(self, text: str) -> CommandResolution:
+        self.calls.append(text)
+        return CommandResolution(CommandResolutionDecision.ABSTAINED)
 
 
 _F4_TACAN_PATTERN = (
@@ -159,6 +190,87 @@ def test_other_aircraft_specific_patterns_are_ignored_when_aircraft_is_known() -
     assert resolution.decision is not CommandResolutionDecision.RESOLVED
 
 
+def test_bracketed_f10_label_is_never_captured_by_the_dynamic_matcher() -> None:
+    # A mission-F10 menu item whose DCS label contains brackets (e.g. "SMOKE [RED]")
+    # must never be treated as a VoiceAttack profile pattern — even when the current
+    # aircraft is unknown. The utterance must reach the delegate untouched.
+    for current_aircraft in (None, "F-4E-45MC"):
+        delegate = _RecordingDelegate(
+            [_f10_surface("SMOKE [RED]"), _f10_surface("[ADMIN] Options")]
+        )
+        matcher = VoiceAttackDynamicCommandMatcher(
+            delegate, lambda aircraft=current_aircraft: aircraft
+        )
+
+        resolution = matcher.resolve("smoke red")
+
+        assert resolution.decision is CommandResolutionDecision.ABSTAINED
+        assert delegate.calls == ["smoke red"]
+
+
+def test_bracketed_f10_label_resolves_through_the_delegate_with_typed_target() -> None:
+    matcher = VoiceAttackDynamicCommandMatcher(
+        CommandSurfaceResolver([_f10_surface("SMOKE [RED]")]),
+        lambda: None,
+    )
+
+    resolution = matcher.resolve("smoke red")
+
+    assert resolution.decision is CommandResolutionDecision.RESOLVED
+    assert resolution.surface is not None
+    # The typed F10 target is preserved — never rewritten into a VoiceAttack dispatch.
+    assert isinstance(resolution.surface.dispatch_target, VaicomF10Action)
+    assert resolution.surface.dispatch_target.label == "SMOKE [RED]"
+
+
+def test_unavailable_bracketed_f10_label_stays_fail_closed() -> None:
+    # Before the fix the matcher rewrote "SMOKE [RED]" into a VoiceAttack dispatch and
+    # returned RESOLVED, bypassing the F10 availability fail-closed entirely.
+    matcher = VoiceAttackDynamicCommandMatcher(
+        CommandSurfaceResolver([_f10_surface("SMOKE [RED]", available=False)]),
+        lambda: None,
+    )
+
+    resolution = matcher.resolve("smoke red")
+
+    assert resolution.decision is not CommandResolutionDecision.RESOLVED
+
+
+def test_equal_rank_dynamic_matches_abstain_to_the_delegate() -> None:
+    # Both patterns structurally match "deploy flaps full" completely, with equal rank
+    # (same aircraft priority, matched tokens, and command length) but different concrete
+    # commands. Picking the first by index order is arbitrary — the matcher must abstain.
+    delegate = _RecordingDelegate(
+        [_surface("Deploy Flaps [Full;Half]"), _surface("Deploy flaps [FULL;HALF]")]
+    )
+    matcher = VoiceAttackDynamicCommandMatcher(delegate, lambda: None)
+
+    resolution = matcher.resolve("deploy flaps full")
+
+    assert resolution.decision is CommandResolutionDecision.ABSTAINED
+    assert delegate.calls == ["deploy flaps full"]
+
+
+def test_equal_rank_duplicates_of_the_same_concrete_command_still_resolve() -> None:
+    # Two profile entries that produce the *same* concrete command are not ambiguous:
+    # tie abstention only triggers when the tied matches would dispatch differently.
+    matcher = VoiceAttackDynamicCommandMatcher(
+        CommandSurfaceResolver(
+            [
+                _surface("[Set;Select] TACAN [channel] [0..9] [0..9]"),
+                _surface("[Select;Set] TACAN [channel] [0..9] [0..9]"),
+            ]
+        ),
+        lambda: None,
+    )
+
+    resolution = matcher.resolve("set TACAN channel nine six")
+
+    assert resolution.decision is CommandResolutionDecision.RESOLVED
+    assert resolution.surface is not None
+    assert resolution.surface.dispatch_target.command_name == "Set TACAN channel 9 6"
+
+
 def test_format_voiceattack_pattern_humanizes_f4_tacan_channel() -> None:
     pattern = (
         "[WSO; Wizzo; Boots;] [Set; Select] TACAN [channel] "
@@ -218,6 +330,96 @@ def test_format_voiceattack_pattern_compresses_repeated_phonetic_letter_slots() 
     )
 
     assert format_voiceattack_pattern(pattern) == "Set/Tune TACAN station <3 letters>"
+
+
+# --- Parser edge cases (pinned as-is, tests only; ADR-0008 wrong_match == 0) ---------
+# These pin the current fail-closed parsing of malformed bracket syntax. If a future
+# parser change alters any of them, that is a deliberate behavior change — update these
+# tests alongside it, never silently.
+
+
+def test_nested_brackets_degrade_to_the_inner_alternation() -> None:
+    # "[[Chaff;Flare]]": the bracket regex is non-nesting, so the outer brackets become
+    # stray punctuation-only literals (stripped) and only the inner alternation survives.
+    # The slot stays REQUIRED — exactly as if the pattern were "[Chaff;Flare]".
+    delegate = _RecordingDelegate([_surface("Countermeasure [[Chaff;Flare]] Program")])
+    matcher = VoiceAttackDynamicCommandMatcher(delegate, lambda: None)
+
+    resolution = matcher.resolve("countermeasure flare program")
+    assert resolution.decision is CommandResolutionDecision.RESOLVED
+    assert resolution.surface is not None
+    assert resolution.surface.dispatch_target.command_name == "Countermeasure Flare Program"
+
+    # The inner slot is still required: omitting it must fall through, never default.
+    resolution = matcher.resolve("countermeasure program")
+    assert resolution.decision is not CommandResolutionDecision.RESOLVED
+    assert delegate.calls == ["countermeasure program"]
+
+
+def test_empty_alternation_slot_is_dropped_entirely() -> None:
+    # "[;]" parses to an optional slot with zero choices, which the parser drops: the
+    # pattern degrades to its literal words only (while still counting as dynamic).
+    delegate = _RecordingDelegate([_surface("Test Mode [;]")])
+    matcher = VoiceAttackDynamicCommandMatcher(delegate, lambda: None)
+
+    resolution = matcher.resolve("test mode")
+
+    assert resolution.decision is CommandResolutionDecision.RESOLVED
+    assert resolution.surface is not None
+    assert resolution.surface.dispatch_target.command_name == "Test Mode"
+    assert delegate.calls == []
+
+
+def test_inverted_numeric_range_never_matches() -> None:
+    # "[9..0]" parses as a real range with start 9 > end 0: no value satisfies
+    # 9 <= v <= 0, so the slot — and therefore the whole pattern — is unreachable.
+    # Fail-closed (every utterance falls through), never a crash or a bogus match.
+    delegate = _RecordingDelegate([_surface("Set Volume [9..0]")])
+    matcher = VoiceAttackDynamicCommandMatcher(delegate, lambda: None)
+
+    for utterance in ("set volume 5", "set volume 9", "set volume 0"):
+        resolution = matcher.resolve(utterance)
+        assert resolution.decision is not CommandResolutionDecision.RESOLVED, utterance
+    assert delegate.calls == ["set volume 5", "set volume 9", "set volume 0"]
+
+
+def test_negative_range_becomes_literal_tokens() -> None:
+    # "-5..5" fails the (unsigned-only) range regex, so the choice degrades to its
+    # punctuation-stripped word tokens ("5", "5"). Pinned as-is, absurd corner included:
+    # the operator must literally speak "five five" and the dispatched command text then
+    # carries the raw "-5..5" choice text. Everything else fails closed — in particular
+    # no numeric interpretation of "-5"/"3" ever sneaks in.
+    delegate = _RecordingDelegate([_surface("Trim Elevation [-5..5]")])
+    matcher = VoiceAttackDynamicCommandMatcher(delegate, lambda: None)
+
+    resolution = matcher.resolve("trim elevation five five")
+    assert resolution.decision is CommandResolutionDecision.RESOLVED
+    assert resolution.surface is not None
+    assert resolution.surface.dispatch_target.command_name == "Trim Elevation -5..5"
+
+    for utterance in ("trim elevation 3", "trim elevation minus 5", "trim elevation 5"):
+        resolution = matcher.resolve(utterance)
+        assert resolution.decision is not CommandResolutionDecision.RESOLVED, utterance
+
+
+def test_underscore_pattern_literal_matches_the_spoken_words() -> None:
+    # STT never produces an underscore: a profile word like "TACAN_CHANNEL" must
+    # tokenize exactly like the spoken "tacan channel" (underscore = separator),
+    # mirroring the resolver tokenizer.
+    matcher = VoiceAttackDynamicCommandMatcher(
+        CommandSurfaceResolver([_surface("[Set;Select] TACAN_CHANNEL [0..9] [0..9]")]),
+        lambda: None,
+    )
+
+    resolution = matcher.resolve("set tacan channel nine six")
+
+    assert resolution.decision is CommandResolutionDecision.RESOLVED
+    assert resolution.surface is not None
+    assert resolution.surface.dispatch_target.command_name == "Set TACAN CHANNEL 9 6"
+
+
+def test_underscore_words_are_speakable_in_the_search_affinity_check() -> None:
+    assert voiceattack_pattern_matches("TACAN_CHANNEL [0..9]", "tacan channel 5")
 
 
 def test_voiceattack_pattern_matches_concrete_search_query() -> None:
