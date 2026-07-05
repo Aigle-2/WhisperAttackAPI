@@ -18,6 +18,7 @@ from vaivox.application.refresh_vocabulary import (
     RefreshVocabulary,
     ReloadVocabulary,
 )
+from vaivox.domain.commands.model import CommandSurface, VaicomF10Action
 
 
 class FakeGenerator:
@@ -164,6 +165,63 @@ def test_mission_vocabulary_applies_only_when_the_overlay_changes():
     assert applied == [("Action CHECK IN",), ()]
     assert any("Mission F10 vocabulary refreshed" in message for message in reporter.messages())
     assert any("Mission F10 vocabulary cleared" in message for message in reporter.messages())
+
+
+def _f10_surface(label, menu_path, action_index):
+    return CommandSurface(
+        id=f"mission_f10:{label.lower().replace(' ', '-')}:{'-'.join(menu_path).lower()}",
+        label=label,
+        aliases=(f"Action {label}",),
+        source="mission_f10",
+        scope="mission",
+        dispatch_target=VaicomF10Action(
+            identifier=f"Action {label}",
+            label=label,
+            action_index=action_index,
+            menu_path=menu_path,
+        ),
+    )
+
+
+def test_mission_vocabulary_applies_when_menu_paths_change_but_labels_do_not():
+    """A DCS menu rebuild with identical labels but new paths must re-apply (self-heal).
+
+    The sink requires menu-path equality at send time, so keeping the old surfaces
+    would reject every dispatch forever; the diff must key on surface identity.
+    """
+    reporter = FakeReporter()
+    original = MissionVocabularySnapshot(
+        ("FLEX NORTH",),
+        surfaces=(_f10_surface("FLEX NORTH", ("F10 Other",), 0),),
+        source="log",
+    )
+    rebuilt = MissionVocabularySnapshot(
+        ("FLEX NORTH",),
+        surfaces=(_f10_surface("FLEX NORTH", ("F10 Other", "Support"), 3),),
+        source="log",
+    )
+    source = FakeMissionSource([original, rebuilt, rebuilt])
+    applied: list[MissionVocabularySnapshot] = []
+
+    def apply(snapshot):
+        applied.append(snapshot)
+        return len(snapshot.phrases)
+
+    use_case = RefreshMissionVocabulary(source, reporter, apply)
+
+    first = use_case.execute()
+    second = use_case.execute()
+    third = use_case.execute()
+
+    assert first.changed is True
+    assert second.changed is True  # same labels, rebuilt paths: must reach the resolver
+    assert second.new_phrases == 0  # the count-only report still diffs on phrases
+    assert third.changed is False  # a truly identical repoll stays quiet
+    assert [snapshot.surfaces for snapshot in applied] == [original.surfaces, rebuilt.surfaces]
+    target = applied[1].surfaces[0].dispatch_target
+    assert isinstance(target, VaicomF10Action)
+    assert target.menu_path == ("F10 Other", "Support")  # the resolver sees the new path
+    assert target.action_index == 3
 
 
 def test_mission_vocabulary_verbose_logging_reports_pull_detail():

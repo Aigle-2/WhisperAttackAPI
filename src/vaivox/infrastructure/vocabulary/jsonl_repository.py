@@ -15,9 +15,15 @@ usage on ``id``.
 All disk access degrades gracefully (logged, never raised) so a missing or malformed
 sidecar can never crash reconciliation — usage simply resets to "never used".
 
-This adapter performs plain, immediate writes. The thread-safe in-memory source of
-truth and the idle-gated atomic swap are ADR-0009 concerns layered on top later; this
-file does not preclude them.
+This adapter performs plain, immediate writes, serialized by an internal re-entrant
+lock: every public method (:meth:`JsonlVocabularyRepository.load`,
+:meth:`JsonlVocabularyRepository.add`, :meth:`JsonlVocabularyRepository.mark_used`,
+:meth:`JsonlVocabularyRepository.replace_entries`) holds the lock for its whole
+read-modify-write, so concurrent writers (the control-server thread, API server
+threads, the Tk UI thread) cannot lose usage stamps or drop entries to a
+last-writer-wins race. Individual file writes additionally stay atomic
+(temp + replace). The thread-safe in-memory source of truth and the idle-gated atomic
+swap are ADR-0009 concerns layered on top later; this file does not preclude them.
 """
 
 from __future__ import annotations
@@ -25,6 +31,7 @@ from __future__ import annotations
 import json
 import logging
 import tempfile
+import threading
 from collections.abc import Sequence
 from datetime import datetime
 from pathlib import Path
@@ -43,6 +50,10 @@ _LOGGER = logging.getLogger(__name__)
 class JsonlVocabularyRepository:
     """Read/write structured vocabulary as JSONL source plus a JSON usage sidecar.
 
+    Every public method is serialized by an internal re-entrant lock, so the adapter
+    is safe to share across the control-server, API, and UI threads without losing
+    concurrent stamps or additions.
+
     Args:
         data_dir: The per-user VAIVOX data directory the source and sidecar live in.
         default_source_dir: Optional application directory holding shipped default JSONL
@@ -53,6 +64,7 @@ class JsonlVocabularyRepository:
         """Bind the repository paths (resolved lazily per call)."""
         self._data_dir = Path(data_dir)
         self._default_source_dir = Path(default_source_dir) if default_source_dir else None
+        self._lock = threading.RLock()
 
     def load(self, kind: VocabularyKind) -> list[GovernedEntry]:
         """Return every entry of ``kind`` joined with its usage stats.
@@ -65,8 +77,9 @@ class JsonlVocabularyRepository:
             (e.g. a hand-added source line) is treated as never used: ``hits == 0`` and
             ``last_used`` at the Unix epoch, so the grace window does not protect it.
         """
-        entries = self._read_source(kind)
-        usage = self._read_usage(kind)
+        with self._lock:
+            entries = self._read_source(kind)
+            usage = self._read_usage(kind)
         governed: list[GovernedEntry] = []
         for entry in entries:
             stats = usage.get(entry.id, UsageStats(last_used=_EPOCH, hits=0))
@@ -86,16 +99,17 @@ class JsonlVocabularyRepository:
         wanted = set(ids)
         if not wanted:
             return
-        for kind in VocabularyKind:
-            known = {entry.id for entry in self._read_source(kind)}
-            relevant = wanted & known
-            if not relevant:
-                continue
-            usage = self._read_usage(kind)
-            for entry_id in relevant:
-                current = usage.get(entry_id, UsageStats(last_used=when, hits=0))
-                usage[entry_id] = current.stamped(when)
-            self._write_usage(kind, usage)
+        with self._lock:
+            for kind in VocabularyKind:
+                known = {entry.id for entry in self._read_source(kind)}
+                relevant = wanted & known
+                if not relevant:
+                    continue
+                usage = self._read_usage(kind)
+                for entry_id in relevant:
+                    current = usage.get(entry_id, UsageStats(last_used=when, hits=0))
+                    usage[entry_id] = current.stamped(when)
+                self._write_usage(kind, usage)
 
     def add(self, entry: VocabularyEntry, when: datetime) -> None:
         """Append a new source ``entry`` and seed its usage at ``when``.
@@ -105,32 +119,33 @@ class JsonlVocabularyRepository:
             when: The creation time, written as the seed ``last_used`` so the grace
                 window protects the entry from immediate eviction.
         """
-        existing = self._read_source(entry.kind)
-        existing_index = next(
-            (index for index, other in enumerate(existing) if other.id == entry.id), None
-        )
-        if existing_index is not None:
-            merged = _merge_entries(existing[existing_index], entry)
-            if merged != existing[existing_index]:
-                existing[existing_index] = merged
-                self._write_effective_source(entry.kind, existing)
-                usage = self._read_usage(entry.kind)
-                usage.setdefault(entry.id, UsageStats(last_used=when, hits=0))
-                self._write_usage(entry.kind, usage)
-                return
-            _LOGGER.warning(
-                "Vocabulary entry '%s' already exists in %s; not re-adding.",
-                entry.id,
-                entry.kind.value,
+        with self._lock:
+            existing = self._read_source(entry.kind)
+            existing_index = next(
+                (index for index, other in enumerate(existing) if other.id == entry.id), None
             )
-            return
-        user_entries = self._read_user_source(entry.kind)
-        user_entries.append(entry)
-        self._write_user_source(entry.kind, user_entries)
+            if existing_index is not None:
+                merged = _merge_entries(existing[existing_index], entry)
+                if merged != existing[existing_index]:
+                    existing[existing_index] = merged
+                    self._write_effective_source(entry.kind, existing)
+                    usage = self._read_usage(entry.kind)
+                    usage.setdefault(entry.id, UsageStats(last_used=when, hits=0))
+                    self._write_usage(entry.kind, usage)
+                    return
+                _LOGGER.warning(
+                    "Vocabulary entry '%s' already exists in %s; not re-adding.",
+                    entry.id,
+                    entry.kind.value,
+                )
+                return
+            user_entries = self._read_user_source(entry.kind)
+            user_entries.append(entry)
+            self._write_user_source(entry.kind, user_entries)
 
-        usage = self._read_usage(entry.kind)
-        usage[entry.id] = UsageStats(last_used=when, hits=0)
-        self._write_usage(entry.kind, usage)
+            usage = self._read_usage(entry.kind)
+            usage[entry.id] = UsageStats(last_used=when, hits=0)
+            self._write_usage(entry.kind, usage)
 
     def replace_entries(self, kind: VocabularyKind, kept: Sequence[GovernedEntry]) -> None:
         """Persist the post-eviction ``kept`` set for ``kind`` (drops everything else).
@@ -143,8 +158,9 @@ class JsonlVocabularyRepository:
             kept: The retained governed entries.
         """
         kept_list = list(kept)
-        self._write_effective_source(kind, [governed.entry for governed in kept_list])
-        self._write_usage(kind, {governed.id: governed.usage for governed in kept_list})
+        with self._lock:
+            self._write_effective_source(kind, [governed.entry for governed in kept_list])
+            self._write_usage(kind, {governed.id: governed.usage for governed in kept_list})
 
     # -- source (JSONL) ----------------------------------------------------------------
 

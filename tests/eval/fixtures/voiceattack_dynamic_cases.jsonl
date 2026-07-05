@@ -1,0 +1,11 @@
+# Dynamic VoiceAttack pattern eval cases. expected_command == null means the matcher MUST
+# abstain (fall through): partial/garbled evidence never resolves (wrong_match == 0 guard).
+{"raw_stt": "Set TACAN channel 96 X-ray", "expected_command": "Set TACAN channel 0 9 6 X-ray", "tags": ["dynamic_pattern", "complete"]}
+{"raw_stt": "Boots select TACAN channel zero nine six Yankee", "expected_command": "Boots Select TACAN channel 0 9 6 Yankee", "tags": ["dynamic_pattern", "complete", "spoken_digits"]}
+{"raw_stt": "Radar Focus Target 12", "expected_command": "Radar Focus Target 12", "tags": ["dynamic_pattern", "complete"]}
+{"raw_stt": "Radar focus target one two", "expected_command": "Radar Focus Target 12", "tags": ["dynamic_pattern", "complete", "spoken_digits"]}
+{"raw_stt": "Set TACAN 96", "expected_command": null, "tags": ["dynamic_pattern", "partial"]}
+{"raw_stt": "Tune TACAN one two", "expected_command": null, "tags": ["dynamic_pattern", "garbled", "unmatched_token"]}
+{"raw_stt": "Set TACAN channel 96", "expected_command": null, "tags": ["dynamic_pattern", "missing_slot"]}
+{"raw_stt": "TACAN channel set 96 X-ray", "expected_command": null, "tags": ["dynamic_pattern", "garbled", "scrambled_order"]}
+{"raw_stt": "Radar Focus Target 25", "expected_command": null, "tags": ["dynamic_pattern", "out_of_range"]}

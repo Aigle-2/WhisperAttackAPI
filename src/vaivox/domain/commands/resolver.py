@@ -59,7 +59,9 @@ class CommandSurfaceResolver:
     """Resolve text against a frozen command-surface index.
 
     Exact matches are resolved before fuzzy matches, with active mission F10 actions
-    taking priority over static VoiceAttack commands. Multi-token F10 labels may also
+    taking priority over static VoiceAttack commands; when every exact F10 candidate is
+    unavailable, an exact available VoiceAttack command sharing the phrase wins instead
+    of a terminal rejection. Multi-token F10 labels may also
     resolve through the anchored ``set call sign <label>`` grammar or when embedded
     contiguously in a longer radio call; the most specific unique label wins. Fuzzy matches
     use the same conservative high/low/margin thresholds as phrase snap, and abstain when
@@ -158,11 +160,18 @@ class CommandSurfaceResolver:
         return matches
 
     def _resolve_exact(self, matches: Sequence[_SurfaceScore]) -> CommandResolution:
-        for kind in (DispatchTargetKind.VAICOM_F10_ACTION, DispatchTargetKind.VOICEATTACK):
+        kinds = (DispatchTargetKind.VAICOM_F10_ACTION, DispatchTargetKind.VOICEATTACK)
+        for position, kind in enumerate(kinds):
             same_kind = [match for match in matches if _target_kind(match.surface) is kind]
             if not same_kind:
                 continue
             available = [match for match in same_kind if match.surface.available]
+            if not available and _has_available_exact(matches, kinds[position + 1 :]):
+                # A stale unavailable mission action must not shadow a live exact
+                # match of a lower-priority kind (e.g. a static VoiceAttack command
+                # sharing the same alias). Without such an alternative, the
+                # unavailable surface still rejects below (fail-closed for F10).
+                continue
             if available:
                 same_kind = available
             ids = {match.surface.id for match in same_kind}
@@ -302,6 +311,15 @@ def _best_for_kind(
         if _target_kind(item.surface) is kind:
             return item
     return None
+
+
+def _has_available_exact(
+    matches: Sequence[_SurfaceScore], kinds: Sequence[DispatchTargetKind]
+) -> bool:
+    """Return whether any exact match of one of ``kinds`` is currently available."""
+    return any(
+        match.surface.available and _target_kind(match.surface) in kinds for match in matches
+    )
 
 
 def _runner_up_score(scored: Sequence[_SurfaceScore], best_id: str) -> float:

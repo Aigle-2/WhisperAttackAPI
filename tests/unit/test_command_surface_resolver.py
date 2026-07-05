@@ -28,6 +28,7 @@ def _f10(
     label: str,
     identifier: str | None = None,
     menu_path: tuple[str, ...] = (),
+    available: bool = True,
 ) -> CommandSurface:
     identifier = identifier or f"Action {label}"
     return CommandSurface(
@@ -40,9 +41,11 @@ def _f10(
             identifier=identifier,
             label=label,
             command_id=20042,
-            action_index=3,
+            action_index=3 if available else None,
             menu_path=menu_path,
         ),
+        available=available,
+        unavailable_reason=None if available else "no live F10 handshake",
     )
 
 
@@ -269,6 +272,62 @@ def test_static_command_resolves_to_voiceattack_command() -> None:
     assert resolution.decision is CommandResolutionDecision.RESOLVED
     assert isinstance(resolution.surface.dispatch_target, VoiceAttackCommand)
     assert resolution.surface.dispatch_target.command_name == "Texaco request rejoin"
+
+
+def test_unavailable_f10_does_not_shadow_an_exact_static_command() -> None:
+    resolver = CommandSurfaceResolver(
+        [
+            _voiceattack("Request Taxi Clearance"),
+            _f10("Request Taxi Clearance", available=False),
+        ]
+    )
+
+    resolution = resolver.resolve("Request Taxi Clearance")
+
+    assert resolution.decision is CommandResolutionDecision.RESOLVED
+    assert resolution.surface is not None
+    assert isinstance(resolution.surface.dispatch_target, VoiceAttackCommand)
+    assert resolution.surface.dispatch_target.command_name == "Request Taxi Clearance"
+
+
+def test_multiple_unavailable_f10_duplicates_still_yield_the_exact_static_command() -> None:
+    resolver = CommandSurfaceResolver(
+        [
+            _f10("Request Taxi Clearance", "Action Request Taxi A", available=False),
+            _f10("Request Taxi Clearance", "Action Request Taxi B", available=False),
+            _voiceattack("Request Taxi Clearance"),
+        ]
+    )
+
+    resolution = resolver.resolve("Request Taxi Clearance")
+
+    assert resolution.decision is CommandResolutionDecision.RESOLVED
+    assert resolution.surface is not None
+    assert isinstance(resolution.surface.dispatch_target, VoiceAttackCommand)
+
+
+def test_unavailable_f10_without_static_alternative_stays_terminally_rejected() -> None:
+    resolver = CommandSurfaceResolver([_f10("Request Takeoff", available=False)])
+
+    resolution = resolver.resolve("Request Takeoff")
+
+    assert resolution.decision is CommandResolutionDecision.REJECTED
+    assert resolution.reason_code == "mission_action_inactive"
+
+
+def test_available_f10_still_wins_over_an_exact_static_command() -> None:
+    resolver = CommandSurfaceResolver(
+        [
+            _voiceattack("Request Taxi Clearance"),
+            _f10("Request Taxi Clearance", available=True),
+        ]
+    )
+
+    resolution = resolver.resolve("Request Taxi Clearance")
+
+    assert resolution.decision is CommandResolutionDecision.RESOLVED
+    assert resolution.surface is not None
+    assert isinstance(resolution.surface.dispatch_target, VaicomF10Action)
 
 
 def test_ambiguous_surfaces_abstain_without_typed_dispatch() -> None:

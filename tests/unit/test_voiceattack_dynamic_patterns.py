@@ -26,46 +26,89 @@ def _surface(pattern: str, *, scope: str = "global") -> CommandSurface:
     )
 
 
-def test_f4_tacan_channel_uses_profile_pattern_not_static_exception() -> None:
-    matcher = VoiceAttackDynamicCommandMatcher(
-        CommandSurfaceResolver(
-            [
-                _surface(
-                    "[WSO; Wizzo; Boots;] [Set; Select] TACAN [channel] "
-                    "[zero;0;1] [0..9] [0..9] [X-ray; Yankee]",
-                    scope="F-4E",
-                )
-            ]
-        ),
+_F4_TACAN_PATTERN = (
+    "[WSO; Wizzo; Boots;] [Set; Select] TACAN [channel] [zero;0;1] [0..9] [0..9] [X-ray; Yankee]"
+)
+
+
+def _f4_tacan_matcher() -> VoiceAttackDynamicCommandMatcher:
+    return VoiceAttackDynamicCommandMatcher(
+        CommandSurfaceResolver([_surface(_F4_TACAN_PATTERN, scope="F-4E")]),
         lambda: "F-4E-45MC",
     )
 
-    resolution = matcher.resolve("Set TACAN 96")
+
+def test_f4_tacan_channel_complete_utterance_uses_profile_pattern() -> None:
+    resolution = _f4_tacan_matcher().resolve("Set TACAN channel 96 X-ray")
 
     assert resolution.decision is CommandResolutionDecision.RESOLVED
     assert resolution.surface is not None
     assert resolution.surface.dispatch_target.command_name == "Set TACAN channel 0 9 6 X-ray"
 
 
-def test_missing_literals_and_choices_can_be_completed_from_the_same_pattern() -> None:
-    matcher = VoiceAttackDynamicCommandMatcher(
-        CommandSurfaceResolver(
-            [
-                _surface(
-                    "[WSO; Wizzo; Boots;] [Set; Select] TACAN [channel] "
-                    "[zero;0;1] [0..9] [0..9] [X-ray; Yankee]",
-                    scope="F-4E",
-                )
-            ]
-        ),
-        lambda: "F-4E-45MC",
-    )
-
-    resolution = matcher.resolve("Tune TACAN one two")
+def test_f4_tacan_channel_spoken_digits_and_address_prefix_resolve() -> None:
+    resolution = _f4_tacan_matcher().resolve("Boots select TACAN channel zero nine six Yankee")
 
     assert resolution.decision is CommandResolutionDecision.RESOLVED
     assert resolution.surface is not None
-    assert resolution.surface.dispatch_target.command_name == "Set TACAN channel 0 1 2 X-ray"
+    assert (
+        resolution.surface.dispatch_target.command_name == "Boots Select TACAN channel 0 9 6 Yankee"
+    )
+
+
+def test_partial_tacan_utterance_falls_through_instead_of_completing() -> None:
+    # "Set TACAN 96" omits the required [channel] literal and the [X-ray;Yankee] slot;
+    # the old bag-of-tokens completion defaulted both. The safety contract forbids
+    # defaulting a slot that was not spoken, so this must fall through.
+    resolution = _f4_tacan_matcher().resolve("Set TACAN 96")
+
+    assert resolution.decision is not CommandResolutionDecision.RESOLVED
+
+
+def test_missing_slot_value_is_never_defaulted() -> None:
+    # Everything spoken except the trailing [X-ray;Yankee] mode slot: abstain rather
+    # than silently picking choices[0].
+    resolution = _f4_tacan_matcher().resolve("Set TACAN channel 96")
+
+    assert resolution.decision is not CommandResolutionDecision.RESOLVED
+
+
+def test_bag_of_tokens_utterance_with_unmatched_words_falls_through() -> None:
+    # "Tune" is not a [Set;Select] choice; the old matcher tolerated the unmatched
+    # token and defaulted the rest. It must abstain now.
+    resolution = _f4_tacan_matcher().resolve("Tune TACAN one two")
+
+    assert resolution.decision is not CommandResolutionDecision.RESOLVED
+
+
+def test_garbled_utterance_sharing_tokens_does_not_resolve() -> None:
+    matcher = VoiceAttackDynamicCommandMatcher(
+        CommandSurfaceResolver([_surface("[Set;Select] TACAN [channel] [0..9] [0..9]")]),
+        lambda: None,
+    )
+
+    # Shares tokens with the pattern but is scrambled / incomplete — must not resolve.
+    for garbled in (
+        "TACAN set channel nine six",
+        "set channel nine six",
+        "channel nine",
+        "set TACAN",
+    ):
+        resolution = matcher.resolve(garbled)
+        assert resolution.decision is not CommandResolutionDecision.RESOLVED, garbled
+
+
+def test_ordered_complete_utterance_still_resolves_the_simple_tacan_pattern() -> None:
+    matcher = VoiceAttackDynamicCommandMatcher(
+        CommandSurfaceResolver([_surface("[Set;Select] TACAN [channel] [0..9] [0..9]")]),
+        lambda: None,
+    )
+
+    resolution = matcher.resolve("set TACAN channel nine six")
+
+    assert resolution.decision is CommandResolutionDecision.RESOLVED
+    assert resolution.surface is not None
+    assert resolution.surface.dispatch_target.command_name == "Set TACAN channel 9 6"
 
 
 def test_dynamic_pattern_matching_is_generic_for_other_numeric_ranges() -> None:
@@ -87,23 +130,19 @@ def test_current_aircraft_scope_wins_over_a_global_dynamic_pattern() -> None:
     matcher = VoiceAttackDynamicCommandMatcher(
         CommandSurfaceResolver(
             [
-                _surface("TACAN Tune [X-Ray;Yankee] [0..1] [0..9] [0..9]"),
-                _surface(
-                    "[WSO; Wizzo; Boots;] [Set; Select] TACAN [channel] "
-                    "[zero;0;1] [0..9] [0..9] [X-ray; Yankee]",
-                    scope="F-4E",
-                ),
+                _surface("Set TACAN [channel] [0..9] [0..9]"),
+                _surface("[Set; Select] TACAN [channel] [0..9] [0..9]", scope="F-4E"),
             ]
         ),
         lambda: "F-4E-45MC",
     )
 
-    resolution = matcher.resolve("Tune TACAN 12")
+    resolution = matcher.resolve("Set TACAN channel 96")
 
     assert resolution.decision is CommandResolutionDecision.RESOLVED
     assert resolution.surface is not None
     assert resolution.surface.scope == "F-4E"
-    assert resolution.surface.dispatch_target.command_name == "Set TACAN channel 0 1 2 X-ray"
+    assert resolution.surface.dispatch_target.command_name == "Set TACAN channel 9 6"
 
 
 def test_other_aircraft_specific_patterns_are_ignored_when_aircraft_is_known() -> None:
@@ -114,7 +153,8 @@ def test_other_aircraft_specific_patterns_are_ignored_when_aircraft_is_known() -
         lambda: "F-4E-45MC",
     )
 
-    resolution = matcher.resolve("TACAN tune 12")
+    # A complete, ordered utterance for the pattern — blocked purely by aircraft scope.
+    resolution = matcher.resolve("TACAN tune X-Ray 0 1 2")
 
     assert resolution.decision is not CommandResolutionDecision.RESOLVED
 

@@ -25,14 +25,24 @@ from vaivox.infrastructure.dcs.menu_listener import DEFAULT_MENU_PORT
 _LOGGER = logging.getLogger(__name__)
 
 #: Bump when the Lua changes so :meth:`ensure_installed` replaces an older deployed block.
+#: (``ensure_installed`` also compares the full rendered content, so any Lua change
+#: redeploys even without a bump — the version documents the wire behavior in the panel.)
+#: v9 sends a small "overflow" marker instead of a snapshot that exceeds one UDP datagram,
+#: so an oversized mission menu fails loud in VAIVOX instead of silently never arriving.
 #: v8 adds the current aircraft/module name to the live snapshot for UI filtering.
 #: v7 periodically re-sends the settled snapshot at the same menu revision so a VAIVOX
 #: process restarted after DCS can establish a fresh live handshake. v6 introduced the scan
 #: of the authoritative ``data.menuOther`` tree that VAICOM itself exports.
-_HOOK_VERSION = "v8"
+_HOOK_VERSION = "v9"
 
 #: Maximum wait for a newly started VAIVOX listener to receive the current DCS snapshot.
 _HEARTBEAT_SECONDS = 5
+
+#: Largest snapshot payload the hook sends in one UDP datagram. The IPv4 UDP maximum is
+#: 65,507 bytes; a margin keeps the check conservative. Larger payloads would be dropped
+#: by ``sock:send`` silently, so the hook sends the overflow marker instead (never a
+#: truncated snapshot).
+_MAX_DATAGRAM_BYTES = 65000
 
 #: Matches any deployed VAIVOX block (any version) plus the blank lines before it, so a stale
 #: or older-version block is removed cleanly before the current one is appended.
@@ -116,7 +126,9 @@ local _vaivox_ok, _vaivox_err = base.pcall(function()
     return nil
   end
 
+  local max_datagram_bytes = {max_datagram_bytes}
   local last_publish = nil
+  local last_overflow_report = nil
   local function publish(phase, advance_revision)
     if advance_revision ~= false then revision = revision + 1 end
     local ok_payload, payload = base.pcall(function()
@@ -132,6 +144,32 @@ local _vaivox_ok, _vaivox_err = base.pcall(function()
     end)
     if not ok_payload then
       _vaivox_report("JSON encode failed: " .. base.tostring(payload), true)
+      return
+    end
+    if #payload > max_datagram_bytes then
+      -- Never send a truncated snapshot: a small overflow marker lets VAIVOX fail loud
+      -- ("mission menu too large") instead of waiting forever for a handshake.
+      local ok_marker, marker = base.pcall(function()
+        return JSON:encode({{
+          type = "vaivox.f10menu",
+          protocol = 2,
+          kind = "overflow",
+          session = session,
+          revision = revision,
+          payload_bytes = #payload,
+          entry_count = #entries,
+        }})
+      end)
+      if ok_marker and sock then base.pcall(function() sock:send(marker) end) end
+      if revision ~= last_overflow_report then
+        last_overflow_report = revision
+        _vaivox_report(
+          "snapshot exceeds one UDP datagram: " .. base.tostring(#payload) ..
+          " bytes / " .. base.tostring(#entries) .. " entries revision=" ..
+          base.tostring(revision), true)
+      end
+      _vaivox_write("vaivox_f10_menu.json", payload)
+      last_publish = monotonic_now()
       return
     end
     if sock then base.pcall(function() sock:send(payload) end) end
@@ -257,6 +295,7 @@ def render_hook(port: int = DEFAULT_MENU_PORT, version: str = _HOOK_VERSION) -> 
         version=version,
         port=port,
         heartbeat_seconds=_HEARTBEAT_SECONDS,
+        max_datagram_bytes=_MAX_DATAGRAM_BYTES,
     )
 
 

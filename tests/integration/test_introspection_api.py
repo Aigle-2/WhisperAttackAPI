@@ -398,6 +398,21 @@ def test_mutating_actions_are_forbidden_by_default(path, body):
     assert exc_info.value.code == 403
 
 
+def test_forbidden_action_with_body_never_resets_the_connection():
+    # Regression: paths that skip the request body (403 gate, reload/generate) must drain
+    # it before replying — closing with unread bytes makes Windows send a TCP RST that can
+    # destroy the in-flight response, surfacing as ConnectionAbortedError instead of the
+    # HTTP status. Hammer the gate and require a clean 403 every single time.
+    instance, host, port = _running_server()
+    try:
+        for _ in range(40):
+            with pytest.raises(urllib.error.HTTPError) as exc_info:
+                _post(host, port, "/vocabulary/generate", {"padding": "x" * 512})
+            assert exc_info.value.code == 403
+    finally:
+        instance.stop()
+
+
 def test_generate_action_forces_regeneration_when_enabled():
     refresh = FakeRefreshVocabulary()
     instance, host, port = _running_server(actions_enabled=True, refresh=refresh)

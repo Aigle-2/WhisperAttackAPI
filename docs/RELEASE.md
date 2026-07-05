@@ -13,6 +13,7 @@ uv run lint-imports --config pyproject.toml --no-cache
 uv run pytest --cov=vaivox
 dotnet build plugin/VaivoxVAPlugin/VaivoxVAPlugin.csproj -c Release
 dotnet build plugin/VaivoxPluginInstaller/VaivoxPluginInstaller.csproj -c Release
+dotnet test plugin/VaivoxVAPlugin.Tests/VaivoxVAPlugin.Tests.csproj -c Release
 ```
 
 Build the release artifact:
@@ -37,6 +38,9 @@ _internal\
 settings.cfg
 fuzzy_word.jsonl
 word_mapping.jsonl
+vaivox_icon.png
+add_icon.png
+Set STT API Key.cmd
 README_FIRST.txt
 VoiceAttack\VAIVOX - VA Profile.vap
 VoiceAttack\Apps\VAIVOX\VaivoxVAPlugin.dll

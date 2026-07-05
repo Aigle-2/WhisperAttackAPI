@@ -2,7 +2,7 @@
 
 A living punch-list of what's left after Phases 0–5 (core). The phased narrative lives in
 [`docs/MIGRATION_PLAN.md`](docs/MIGRATION_PLAN.md); decisions are in [`docs/adr/`](docs/adr/).
-At last update the tree is green: **243 tests**, ruff / format / mypy / import-linter all
+At last update the tree is green: **535 tests**, ruff / format / mypy / import-linter all
 pass via `uv run` (see [AGENTS.md](AGENTS.md)).
 
 **Done so far (Phase 5):** A governance core (ADR-0004), C telemetry persistence
@@ -33,17 +33,18 @@ usage stamping against a live mission.
 - [x] **Live usage stamping / recency (ADR-0004) — code done.** On a matched outcome
   `route_command` runs Tier 1 attribution and calls
   `VocabularyRepository.mark_used(credited_ids, clock.now())`. *Reachable scope:* attribution
-  is a surface-form Tier 1 proxy today — the live pipeline reads vocab from `config` (not the
-  repository) and emits no per-edit provenance, so an entry is credited when its canonical
-  term survives into the matched command; precise per-edit provenance waits on the pipeline
-  reading vocab from `VocabularyRepository`. Activated by the DCS smoke below.
+  is a surface-form Tier 1 proxy today — the live pipeline now reads vocab from
+  `VocabularyRepository` but emits no per-edit provenance, so an entry is credited when its
+  canonical term survives into the matched command; precise crediting waits on
+  pipeline-emitted per-edit provenance. Activated by the DCS smoke below.
 - [ ] **Near-miss capture (ADR-0006 §3).** The snapper already records near-misses into
   telemetry (`SnapSummary.near_misses`) on every abstain. *Remaining:* the offline
   review/report that proposes new mappings/aliases from frequent not-founds — needs
   accumulated live match data (so it follows the DCS smoke below).
 - [ ] **Tier 2 counterfactual attribution (ADR-0004).** Pipeline-replay + phrase-index
-  oracle on ambiguous matches. Larger; needs the match signal **and** the pipeline reading
-  vocab from `VocabularyRepository` (so attribution can credit by exact edit, not surface form).
+  oracle on ambiguous matches. Larger; needs the match signal **and** pipeline-emitted
+  per-edit provenance (the pipeline now reads vocab from `VocabularyRepository`, but
+  crediting by exact edit — not surface form — still needs the provenance).
 - [x] **C# `dotnet` build + deploy — done on the dev rig.** `VaivoxVAPlugin.csproj`
   targets `net8.0`, matching the VoiceAttack 2 plugin contract; it built **0 warnings / 0
   errors** with a .NET 8 SDK. `VaivoxVAPlugin.dll` + `VaivoxVAPlugin.deps.json` were
@@ -100,11 +101,11 @@ usage stamping against a live mission.
   `tools/generate_vaicom_keyterms.py`), and **hot-applies** the regenerated phrase index
   through the ADR-0009 reload seam. `VaivoxApp` runs it on a daemon thread at startup; it
   reports status and falls back to the seed when no install is found. Unit-tested with the
-  generator faked (trigger logic + status) + the adapter's staleness branches. *Follow-ups:*
-  keyterms apply on next launch (STT loads them at startup, not hot); bundle/migrate the
-  generator into the frozen build (today it degrades to "generator unavailable" in a
-  packaged exe — see "Generator end-to-end" in §1); the UI "Refresh" button is a thin
-  `execute(force=True)` call (still part of ADR-0005 item 4 below).
+  generator faked (trigger logic + status) + the adapter's staleness branches. The generator
+  is **bundled** in the frozen build
+  (`infrastructure/vocabulary/vaicom_generator_core.py`, wrapped by `vaicom_generator.py`)
+  and the UI "Refresh" button ships (`ui/app.py`, a thin `execute(force=True)` call).
+  *Follow-up:* keyterms apply on next launch (STT loads them at startup, not hot).
 - [ ] **Vocabulary / index hot-reload (ADR-0009)** — *phrase index ✅; vocab swap +
   file-watch deferred.* The idle-gated atomic swap **mechanism** shipped: the generic
   `IdleGatedSwap[T]` (`infrastructure/reload/idle_gated.py`) + `ReloadablePhraseSnapper`
@@ -113,9 +114,10 @@ usage stamping against a live mission.
   phrases". The snapper is wired through it (`build_phrase_snapper`) behind the new
   `PhraseMatcher` port and exposed on `WiredApp.phrase_snapper` for a reload trigger to
   call (#3 background-gen / the #4 reload action). The eval still builds a frozen
-  `PhraseSnapper`, so nothing leaks into the metrics. *Remaining:* extend the swap to the
-  vocabulary once the pipeline reads word-mappings/fuzzy from `VocabularyRepository`
-  (today it reads them from `config`), the LRU maintenance pass, and the optional JSONL
+  `PhraseSnapper`, so nothing leaks into the metrics. A vocabulary swap is no longer
+  needed: the pipeline reads word-mappings/fuzzy **live** from `VocabularyRepository`
+  (`RepositoryReconciliationVocabulary`, projected at read time), so repository writes go
+  live on the next utterance. *Remaining:* the LRU maintenance pass and the optional JSONL
   file-watch (ADR-0009 action item 3).
 - [ ] **Governance maintenance wiring (ADR-0004).** Wire `VocabularyGovernor.govern`
   (eviction) into a maintenance pass + `VocabularyRepository.replace_entries`. Meaningful
@@ -126,8 +128,9 @@ usage stamping against a live mission.
   (aliases grouped by replacement, slug ids, `DEFAULT` origin) and seed them through the
   repository; one-shot CLI `tools/migrate_vocabulary.py`, idempotent by id. Tested (converter
   + a real repo round-trip) and validated end-to-end on the repo defaults (21 fuzzy + 48
-  mappings). *Follow-up:* auto-run on first launch waits on the pipeline reading vocab from
-  the repository (today the live pipeline still reads from `config`).
+  mappings). *Follow-up done:* the migration auto-runs at startup (`composition.py` seeds
+  the repository from any legacy files) and the live pipeline reads vocab from the
+  repository (`RepositoryReconciliationVocabulary`).
 - [ ] **Phrase-snap follow-ups (ADR-0011)** — *thresholds-in-settings ✅; recipient
   segmentation deferred.* The `HIGH` / `LOW` / `MARGIN` thresholds are now overridable in
   `settings.cfg` (`snap_high` / `snap_low` / `snap_margin`, defaults = the eval-calibrated

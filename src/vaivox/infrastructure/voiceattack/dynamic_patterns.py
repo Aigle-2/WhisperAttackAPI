@@ -6,12 +6,18 @@ VoiceAttack profiles can define commands with bracketed slots, for example
 The generated VAICOM phrase index keeps those patterns as text, but dispatch must send a
 concrete utterance that VoiceAttack can execute. This adapter decorates the normal
 command-surface resolver with a generic bracket-pattern matcher.
+
+Safety contract (ADR-0008/ADR-0011): only a *complete, ordered* utterance may resolve a
+dynamic pattern — every input token must be consumed by the pattern's elements in profile
+order, required slots must be spoken (a slot value is never defaulted), and no unmatched
+tokens are tolerated. Anything partial or garbled falls through to the delegate resolver
+so the conservative three-band abstain discipline stays in charge.
 """
 
 from __future__ import annotations
 
 import re
-from collections.abc import Callable, Iterable, Sequence
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from typing import Protocol
 
@@ -128,18 +134,14 @@ class _PatternMatch:
     surface: CommandSurface
     command_text: str
     matched_tokens: int
-    defaulted_slots: int
-    unmatched_tokens: int
     aircraft_priority: int
 
     @property
-    def rank(self) -> tuple[int, int, int, int, int]:
+    def rank(self) -> tuple[int, int, int]:
         """Sort key; higher means a safer, more specific match."""
         return (
             self.aircraft_priority,
             self.matched_tokens,
-            -self.defaulted_slots,
-            -self.unmatched_tokens,
             len(self.command_text),
         )
 
@@ -158,7 +160,13 @@ class VoiceAttackDynamicCommandMatcher:
         return self._delegate.surfaces
 
     def resolve(self, text: str) -> CommandResolution:
-        """Resolve dynamic profile patterns before falling back to the regular resolver."""
+        """Resolve dynamic profile patterns before falling back to the regular resolver.
+
+        Only a complete, ordered match of a pattern may resolve here (score 100 is then a
+        true structural exact match, not synthetic confidence). Partial or garbled
+        evidence never resolves — it falls through to the delegate resolver so the
+        conservative abstain bands apply.
+        """
         match = _best_dynamic_match(text, self._delegate.surfaces, self._get_current_aircraft())
         if match is not None:
             surface = CommandSurface(
@@ -225,18 +233,60 @@ def format_voiceattack_pattern(pattern: str) -> str:
 
 
 def voiceattack_pattern_matches(pattern: str, query: str) -> bool:
-    """Return whether ``query`` is a concrete example of ``pattern``."""
+    """Return whether ``query`` plausibly refers to ``pattern``.
+
+    This is a deliberately lenient affinity check used only by the Commands-window
+    search filter: every query token must be speakable somewhere in the pattern (a
+    literal token, a slot-choice token, or a digit string that fits the pattern's
+    numeric slots). It must never gate dispatch —
+    ``VoiceAttackDynamicCommandMatcher.resolve`` only resolves complete ordered matches.
+    """
     if not _is_dynamic_pattern(pattern):
         return False
-    surface = CommandSurface(
-        id="voiceattack:query-probe",
-        label=pattern,
-        aliases=(),
-        source="voiceattack",
-        scope="global",
-        dispatch_target=VoiceAttackCommand(pattern),
+    query_tokens = _tokens(query)
+    if not query_tokens:
+        return False
+    elements = _parse_pattern(pattern)
+    if not elements:
+        return False
+    word_tokens, ranges = _pattern_vocabulary(elements)
+    return all(_token_is_speakable(token, word_tokens, ranges) for token in query_tokens)
+
+
+def _pattern_vocabulary(
+    elements: Sequence[_Element],
+) -> tuple[frozenset[str], tuple[tuple[int, int], ...]]:
+    words: set[str] = set()
+    ranges: list[tuple[int, int]] = []
+    for element in elements:
+        if isinstance(element, _Literal):
+            words.update(element.tokens)
+            continue
+        for choice in element.choices:
+            if choice.is_range:
+                if choice.range_start is not None and choice.range_end is not None:
+                    ranges.append((choice.range_start, choice.range_end))
+                continue
+            words.update(choice.tokens)
+    return frozenset(words), tuple(ranges)
+
+
+def _token_is_speakable(
+    token: str,
+    word_tokens: frozenset[str],
+    ranges: tuple[tuple[int, int], ...],
+) -> bool:
+    if token in word_tokens:
+        return True
+    if not token.isdigit():
+        return False
+    value = int(token)
+    if any(start <= value <= end for start, end in ranges):
+        return True
+    single_digit_ranges = [(start, end) for start, end in ranges if start <= 9 and end <= 9]
+    return bool(single_digit_ranges) and all(
+        any(start <= int(digit) <= end for start, end in single_digit_ranges) for digit in token
     )
-    return _match_pattern(query, surface, current_aircraft=None) is not None
 
 
 def _best_dynamic_match(
@@ -271,28 +321,14 @@ def _match_pattern(
     if not tokens:
         return None
 
-    exact = _ordered_match(elements, tokens)
-    if exact is not None:
-        command_text, matched_tokens, defaulted_slots = exact
-        return _PatternMatch(
-            surface=surface,
-            command_text=command_text,
-            matched_tokens=matched_tokens,
-            defaulted_slots=defaulted_slots,
-            unmatched_tokens=0,
-            aircraft_priority=aircraft_priority,
-        )
-
-    completed = _completion_match(elements, tokens)
-    if completed is None:
+    complete = _ordered_match(elements, tokens)
+    if complete is None:
         return None
-    command_text, matched_tokens, defaulted_slots, unmatched_tokens = completed
+    command_text, matched_tokens = complete
     return _PatternMatch(
         surface=surface,
         command_text=command_text,
         matched_tokens=matched_tokens,
-        defaulted_slots=defaulted_slots,
-        unmatched_tokens=unmatched_tokens,
         aircraft_priority=aircraft_priority,
     )
 
@@ -362,19 +398,28 @@ def _slot_element(text: str) -> _Slot:
 def _ordered_match(
     elements: Sequence[_Element],
     input_tokens: Sequence[str],
-) -> tuple[str, int, int] | None:
-    """Match tokens in profile order, allowing optional slots to be skipped."""
+) -> tuple[str, int] | None:
+    """Match every input token against the profile elements, in order.
+
+    This is the only path that may produce a dispatchable command: the utterance must
+    cover the pattern's literal tokens ordered and contiguously, every required slot must
+    be spoken (a slot value is never defaulted), and every input token must be consumed.
+    The one interpretation allowed is numeric: a contiguous run of single-digit numeric
+    slots may be filled by fewer spoken digit tokens (e.g. ``96`` filling
+    ``[0..9] [0..9] [0..9]`` as ``0 9 6``) because the spoken number alone determines
+    every digit — zero-padding only, never a nonzero default digit.
+    """
+    numeric_runs = _numeric_runs(elements)
 
     def step(
         element_index: int,
         token_index: int,
         output: tuple[str, ...],
         matched: int,
-        defaulted: int,
-    ) -> tuple[str, int, int] | None:
+    ) -> tuple[str, int] | None:
         if element_index >= len(elements):
             if token_index == len(input_tokens):
-                return " ".join(output), matched, defaulted
+                return " ".join(output), matched
             return None
 
         element = elements[element_index]
@@ -385,9 +430,27 @@ def _ordered_match(
                     token_index + len(element.tokens),
                     (*output, element.text),
                     matched + len(element.tokens),
-                    defaulted,
                 )
             return None
+
+        run = numeric_runs.get(element_index)
+        if run is not None:
+            spoken_digits = _leading_digit_tokens(input_tokens, token_index)
+            for count in range(len(spoken_digits), 0, -1):
+                filled = _fill_numeric_run(run, spoken_digits[:count])
+                if filled is None:
+                    continue
+                run_output, used_numbers = filled
+                if used_numbers != count:
+                    continue
+                result = step(
+                    element_index + len(run),
+                    token_index + used_numbers,
+                    (*output, *run_output),
+                    matched + used_numbers,
+                )
+                if result is not None:
+                    return result
 
         for choice in element.choices:
             consumed = _match_choice(input_tokens, token_index, choice)
@@ -398,75 +461,26 @@ def _ordered_match(
                 token_index + len(consumed),
                 (*output, _choice_output(choice, consumed)),
                 matched + len(consumed),
-                defaulted,
             )
             if result is not None:
                 return result
         if element.optional:
-            return step(element_index + 1, token_index, output, matched, defaulted)
+            return step(element_index + 1, token_index, output, matched)
         return None
 
-    return step(0, 0, (), 0, 0)
+    return step(0, 0, (), 0)
 
 
-def _completion_match(
-    elements: Sequence[_Element],
+def _leading_digit_tokens(
     input_tokens: Sequence[str],
-) -> tuple[str, int, int, int] | None:
-    """Fill omitted profile slots when the utterance clearly names the dynamic command."""
-    numeric_runs = _numeric_runs(elements)
-    if not numeric_runs:
-        return None
-
-    number_tokens = [token for token in input_tokens if token.isdigit()]
-    if not number_tokens:
-        return None
-
-    input_bag = _token_bag(input_tokens)
-    output: list[str] = []
-    consumed_bag: dict[str, int] = {}
-    matched = 0
-    defaulted = 0
-    number_index = 0
-    index = 0
-    while index < len(elements):
-        element = elements[index]
-        if isinstance(element, _Literal):
-            if not _consume_required_tokens(input_bag, consumed_bag, element.tokens):
-                return None
-            output.append(element.text)
-            matched += len(element.tokens)
-            index += 1
-            continue
-
-        run = numeric_runs.get(index)
-        if run is not None:
-            filled = _fill_numeric_run(run, number_tokens[number_index:])
-            if filled is None:
-                return None
-            run_output, used_numbers = filled
-            output.extend(run_output)
-            matched += len("".join(number_tokens[number_index : number_index + used_numbers]))
-            number_index += used_numbers
-            index += len(run)
-            continue
-
-        choice = _choose_textual_slot(element, input_bag, consumed_bag)
-        if choice is None:
-            if element.optional:
-                index += 1
-                continue
-            choice = element.choices[0]
-            defaulted += 1
-        else:
-            matched += len(choice.tokens)
-        output.append(choice.text)
-        index += 1
-
-    if number_index < len(number_tokens):
-        return None
-    unmatched = _unmatched_tokens(input_bag, consumed_bag)
-    return " ".join(output), matched, defaulted, unmatched
+    token_index: int,
+) -> tuple[str, ...]:
+    digits: list[str] = []
+    for token in input_tokens[token_index:]:
+        if not token.isdigit():
+            break
+        digits.append(token)
+    return tuple(digits)
 
 
 def _numeric_runs(elements: Sequence[_Element]) -> dict[int, tuple[_Slot, ...]]:
@@ -526,7 +540,11 @@ def _fill_numeric_run(
     if len(digits) > len(run):
         return None
     if len(digits) < len(run):
-        pad = "".join(str(start) for start, _end in ranges[: len(run) - len(digits)])
+        # Zero-pad only: the spoken number alone must determine every digit. A slot
+        # whose range does not start at 0 would need a defaulted nonzero digit — abstain.
+        if any(start != 0 for start, _end in ranges[: len(run) - len(digits)]):
+            return None
+        pad = "0" * (len(run) - len(digits))
         digits = f"{pad}{digits}"
     for digit, (start, end) in zip(digits, ranges, strict=True):
         value = int(digit)
@@ -617,23 +635,6 @@ def _format_choice(choice: _Choice) -> str:
     return choice.text
 
 
-def _choose_textual_slot(
-    slot: _Slot,
-    input_bag: dict[str, int],
-    consumed_bag: dict[str, int],
-) -> _Choice | None:
-    candidates = [
-        choice
-        for choice in slot.choices
-        if choice.tokens and _has_available_tokens(input_bag, consumed_bag, choice.tokens)
-    ]
-    if not candidates:
-        return None
-    choice = max(candidates, key=lambda item: len(item.tokens))
-    _consume_tokens(consumed_bag, choice.tokens)
-    return choice
-
-
 def _match_choice(
     input_tokens: Sequence[str],
     token_index: int,
@@ -668,45 +669,6 @@ def _tokens_match(
     expected: Sequence[str],
 ) -> bool:
     return tuple(input_tokens[token_index : token_index + len(expected)]) == tuple(expected)
-
-
-def _consume_required_tokens(
-    input_bag: dict[str, int],
-    consumed_bag: dict[str, int],
-    tokens: Iterable[str],
-) -> bool:
-    if not _has_available_tokens(input_bag, consumed_bag, tokens):
-        return False
-    _consume_tokens(consumed_bag, tokens)
-    return True
-
-
-def _has_available_tokens(
-    input_bag: dict[str, int],
-    consumed_bag: dict[str, int],
-    tokens: Iterable[str],
-) -> bool:
-    needed = _token_bag(tokens)
-    return all(
-        input_bag.get(token, 0) - consumed_bag.get(token, 0) >= count
-        for token, count in needed.items()
-    )
-
-
-def _consume_tokens(consumed_bag: dict[str, int], tokens: Iterable[str]) -> None:
-    for token in tokens:
-        consumed_bag[token] = consumed_bag.get(token, 0) + 1
-
-
-def _unmatched_tokens(input_bag: dict[str, int], consumed_bag: dict[str, int]) -> int:
-    return sum(max(0, count - consumed_bag.get(token, 0)) for token, count in input_bag.items())
-
-
-def _token_bag(tokens: Iterable[str]) -> dict[str, int]:
-    bag: dict[str, int] = {}
-    for token in tokens:
-        bag[token] = bag.get(token, 0) + 1
-    return bag
 
 
 def _aircraft_priority(scope: str, current_aircraft: str | None) -> int:

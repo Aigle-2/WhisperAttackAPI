@@ -2237,6 +2237,7 @@ source = { editable = "." }
 dependencies = [
     { name = "rapidfuzz", marker = "sys_platform == 'linux' or sys_platform == 'win32'" },
     { name = "text2digits", marker = "sys_platform == 'linux' or sys_platform == 'win32'" },
+    { name = "wcwidth", marker = "sys_platform == 'linux' or sys_platform == 'win32'" },
 ]
 
 [package.optional-dependencies]
@@ -2250,7 +2251,6 @@ app = [
     { name = "sounddevice", marker = "sys_platform == 'linux' or sys_platform == 'win32'" },
     { name = "soundfile", marker = "sys_platform == 'linux' or sys_platform == 'win32'" },
     { name = "ttkbootstrap", marker = "sys_platform == 'linux' or sys_platform == 'win32'" },
-    { name = "wcwidth", marker = "sys_platform == 'linux' or sys_platform == 'win32'" },
 ]
 full = [
     { name = "darkdetect", marker = "sys_platform == 'linux' or sys_platform == 'win32'" },
@@ -2265,7 +2265,6 @@ full = [
     { name = "torch", marker = "sys_platform == 'linux' or sys_platform == 'win32'" },
     { name = "transformers", marker = "sys_platform == 'linux' or sys_platform == 'win32'" },
     { name = "ttkbootstrap", marker = "sys_platform == 'linux' or sys_platform == 'win32'" },
-    { name = "wcwidth", marker = "sys_platform == 'linux' or sys_platform == 'win32'" },
 ]
 mcp = [
     { name = "mcp", marker = "sys_platform == 'linux' or sys_platform == 'win32'" },
@@ -2303,7 +2302,7 @@ requires-dist = [
     { name = "transformers", marker = "extra == 'full'" },
     { name = "ttkbootstrap", marker = "extra == 'app'" },
     { name = "vaivox", extras = ["app"], marker = "extra == 'full'" },
-    { name = "wcwidth", marker = "extra == 'app'" },
+    { name = "wcwidth" },
 ]
 provides-extras = ["app", "full", "mcp"]
 

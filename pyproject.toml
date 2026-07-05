@@ -40,6 +40,9 @@ classifiers = [
 dependencies = [
     "rapidfuzz==3.14.5",
     "text2digits==0.1.2",
+    # Tiny, pure-Python; imported by the kneeboard sink, which the default-sync test
+    # suite exercises (tests/unit/test_kneeboard_sink.py), so it lives in core.
+    "wcwidth",
 ]
 
 [project.optional-dependencies]
@@ -55,7 +58,6 @@ app = [
     "pillow",
     "pid",
     "darkdetect",
-    "wcwidth",
 ]
 # Local, on-device speech-to-text on top of the app runtime (the former
 # requirements.txt). Install with `uv sync --extra full`. CUDA torch wheels need the

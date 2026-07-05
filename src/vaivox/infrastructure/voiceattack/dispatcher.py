@@ -30,14 +30,26 @@ class TypedCommandDispatcher:
     def dispatch(self, target: DispatchTarget) -> CommandDispatchResult:
         """Dispatch ``target`` through the adapter matching its target kind."""
         if isinstance(target, VoiceAttackCommand):
-            match = self._voiceattack.send(target.command_name)
-            accepted = True if match is None else match.matched
+            delivery = self._voiceattack.send(target.command_name)
+            if delivery.delivered:
+                # An unknown match (``None``: un-rebuilt plugin, fire-and-forget, degraded
+                # reply) keeps parity with the pre-return-channel behaviour: the command
+                # did fire, so the dispatch counts as accepted.
+                match = delivery.match
+                accepted = True if match is None else match.matched
+                detail = "VoiceAttack exact-name command"
+            else:
+                # The command never reached VoiceAttack: the dispatch did not happen, so
+                # telemetry must not claim it was accepted (and there is no match outcome).
+                match = None
+                accepted = False
+                detail = "VoiceAttack unreachable: command not delivered"
             return CommandDispatchResult(
                 dispatch=DispatchOutcome(
                     target_kind=DispatchTargetKind.VOICEATTACK.value,
                     accepted=accepted,
                     resolved_target=target.command_name,
-                    detail="VoiceAttack exact-name command",
+                    detail=detail,
                 ),
                 match=match,
             )

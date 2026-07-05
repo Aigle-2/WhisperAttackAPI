@@ -11,6 +11,19 @@ DCS establish a fresh live handshake; an already-synchronized listener ignores t
 revision without invalidating its handles. The listener debounces changed snapshots and
 commits only the settled menu. Duplicate labels on distinct menu paths are omitted from the
 label-only dispatch map so speech resolution fails closed rather than choosing arbitrarily.
+
+The heartbeat doubles as a liveness signal: when no valid hook datagram arrives for longer
+than :data:`MENU_STALE_AFTER_SECONDS` the listener invalidates the settled map (same effect
+as a session change), warns that the DCS menu link is lost, and waits for the next snapshot.
+Because invalidation resets the session/revision floor, a resumed heartbeat at the same
+session and revision re-establishes the map without a DCS restart.
+
+A snapshot larger than one UDP datagram cannot be delivered at all, so a v9 hook sends a
+small **overflow marker** (``kind: "overflow"``) instead of a truncated snapshot. The
+listener treats the marker as a menu mutation whose content never arrived: it invalidates
+the settled map (fail closed — the old handles are stale) and warns once per revision
+("mission menu too large"), while still stamping liveness so the heartbeat TTL does not
+fire on top. An older hook simply never sends the marker.
 """
 
 from __future__ import annotations
@@ -39,6 +52,28 @@ MENU_PROTOCOL_VERSION = 2
 #: Message type tag the hook stamps, so an unrelated datagram on the port is ignored.
 _MESSAGE_TYPE = "vaivox.f10menu"
 
+#: Interval at which the hook re-sends the settled snapshot (protocol-v7 heartbeat).
+HEARTBEAT_INTERVAL_SECONDS = 5.0
+
+#: Heartbeat silence beyond this invalidates the settled map (~2.5x the heartbeat interval),
+#: so a DCS exit/crash cannot leave dispatchable handles pointing into the void.
+MENU_STALE_AFTER_SECONDS = 2.5 * HEARTBEAT_INTERVAL_SECONDS
+
+#: Receive timeout giving the blocking loop a periodic tick to evaluate staleness.
+_RECV_TICK_SECONDS = 1.0
+
+#: Status message prefix reported when heartbeat silence invalidates the map.
+_LINK_LOST_MESSAGE = "DCS menu link lost"
+
+#: Status message prefix reported when the hook signals an undeliverable oversized menu.
+_MENU_OVERFLOW_MESSAGE = "DCS mission menu too large"
+
+#: ``kind`` tag stamped on the hook's overflow marker datagram (never a snapshot).
+_OVERFLOW_KIND = "overflow"
+
+#: Error prefixes cleared automatically once a live snapshot commits again.
+_TRANSIENT_ERROR_PREFIXES = (_LINK_LOST_MESSAGE, _MENU_OVERFLOW_MESSAGE)
+
 _RECV_BUFFER_BYTES = 64 * 1024
 _MENU_FILE = "f10_menu.json"
 
@@ -56,6 +91,16 @@ class MissionMenuHealth:
     ambiguous_labels: tuple[str, ...]
     last_update_unix: float | None
     error: str | None
+
+
+@dataclass(frozen=True)
+class _OverflowMarker:
+    """Hook notice that the current menu snapshot exceeds one UDP datagram (v9 hook)."""
+
+    session_id: str
+    revision: int
+    payload_bytes: int
+    entry_count: int
 
 
 @dataclass(frozen=True)
@@ -91,6 +136,7 @@ class MissionMenuListener:
         on_update: Callable[[int], None] | None = None,
         on_error: Callable[[str], None] | None = None,
         debounce_seconds: float = 0.4,
+        stale_after_seconds: float = MENU_STALE_AFTER_SECONDS,
     ) -> None:
         """Configure the receiver without restoring any stale dispatch state.
 
@@ -100,8 +146,11 @@ class MissionMenuListener:
             persist_path: Optional diagnostic mirror of the last live snapshot. It is never
                 restored because ``ActionIndex`` values cannot cross DCS sessions safely.
             on_update: Optional callback invoked with the settled, unambiguous command count.
-            on_error: Optional callback invoked when the listener cannot bind.
+            on_error: Optional callback invoked when the listener cannot bind, when
+                heartbeat silence invalidates the settled map, or when the hook reports an
+                oversized (undeliverable) menu snapshot.
             debounce_seconds: Quiet window before a cumulative snapshot becomes authoritative.
+            stale_after_seconds: Heartbeat silence beyond which the settled map is invalidated.
         """
         self._host = host
         self._port = port
@@ -109,6 +158,7 @@ class MissionMenuListener:
         self._on_update = on_update
         self._on_error = on_error
         self._debounce_seconds = debounce_seconds
+        self._stale_after_seconds = stale_after_seconds
         self._menu: dict[str, int] = {}
         self._entries: tuple[MissionMenuEntry, ...] = ()
         self._ambiguous_labels: tuple[str, ...] = ()
@@ -116,8 +166,10 @@ class MissionMenuListener:
         self._revision: int | None = None
         self._current_aircraft: str | None = None
         self._last_update_unix: float | None = None
+        self._last_datagram_monotonic: float | None = None
         self._listener_bound = False
         self._error: str | None = None
+        self._overflow_warned: tuple[str, int] | None = None
         self._pending: _MenuSnapshot | None = None
         self._lock = threading.Lock()
         self._thread: threading.Thread | None = None
@@ -174,6 +226,9 @@ class MissionMenuListener:
         try:
             self._socket = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
             self._socket.bind((self._host, self._port))
+            # A finite receive timeout turns the blocking loop into a periodic tick so
+            # heartbeat silence is detected even though no datagram ever arrives.
+            self._socket.settimeout(_RECV_TICK_SECONDS)
         except OSError as error:
             message = f"F10 menu listener could not bind {self._host}:{self._port} ({error})"
             with self._lock:
@@ -189,6 +244,9 @@ class MissionMenuListener:
         while self._running:
             try:
                 data, _addr = self._socket.recvfrom(_RECV_BUFFER_BYTES)
+            except TimeoutError:  # socket.timeout: no datagram this tick, evaluate staleness
+                self._check_staleness()
+                continue
             except OSError:
                 break
             self._handle_datagram(data)
@@ -197,11 +255,21 @@ class MissionMenuListener:
 
     def _handle_datagram(self, data: bytes) -> None:
         """Invalidate stale handles, then stage or immediately commit a snapshot."""
-        snapshot = _parse_snapshot(data)
+        record = _decode_record(data)
+        if record is None:
+            return
+        marker = _parse_overflow_marker(record)
+        if marker is not None:
+            self._handle_overflow(marker)
+            return
+        snapshot = _parse_snapshot(record)
         if snapshot is None:
             return
         immediate = snapshot.phase in {"loaded", "reset"}
         with self._lock:
+            # Any valid hook datagram (including a duplicate-revision heartbeat that is
+            # otherwise ignored) proves the DCS link is alive.
+            self._last_datagram_monotonic = time.monotonic()
             session_changed = snapshot.session_id != self._session_id
             current_revision = self._revision if snapshot.session_id == self._session_id else None
             pending_revision = (
@@ -232,6 +300,7 @@ class MissionMenuListener:
                 self._revision = snapshot.revision
                 self._current_aircraft = snapshot.current_aircraft
                 self._last_update_unix = time.time()
+                self._clear_transient_error_locked()
                 received_at = self._last_update_unix
             else:
                 self._pending = snapshot
@@ -244,6 +313,51 @@ class MissionMenuListener:
             self._emit_notify(len(snapshot.entries))
             return
         self._schedule_commit(snapshot.session_id, snapshot.revision)
+
+    def _handle_overflow(self, marker: _OverflowMarker) -> None:
+        """Fail closed on an oversized menu: invalidate handles and warn once per revision.
+
+        The marker proves the hook is alive (liveness is stamped so the heartbeat TTL does
+        not also fire) but reports a menu mutation whose content could not be delivered.
+        Per the ADR-0012 contract, every incoming mutation invalidates the old map
+        immediately — keeping stale handles dispatchable after a known menu change would
+        let speech fire the wrong action. The hook re-sends the marker with each 5s
+        heartbeat, so the warning is deduplicated per session/revision; a later fitting
+        snapshot (higher revision) recovers and clears the warning.
+
+        Args:
+            marker: The parsed overflow marker datagram.
+        """
+        with self._lock:
+            self._last_datagram_monotonic = time.monotonic()
+            key = (marker.session_id, marker.revision)
+            if key == self._overflow_warned:
+                return  # the 5s heartbeat re-send of the same oversized revision
+            if (
+                marker.session_id == self._session_id
+                and self._revision is not None
+                and marker.revision < self._revision
+            ):
+                return  # stale marker older than the committed snapshot
+            self._overflow_warned = key
+            self._menu = {}
+            self._entries = ()
+            self._ambiguous_labels = ()
+            self._pending = None
+            self._session_id = marker.session_id
+            self._revision = marker.revision
+            self._current_aircraft = None
+            message = (
+                f"{_MENU_OVERFLOW_MESSAGE}: snapshot of {marker.payload_bytes} bytes / "
+                f"{marker.entry_count} entries exceeds one UDP datagram; "
+                "F10 index cleared until the menu shrinks"
+            )
+            self._error = message
+        if self._commit_timer is not None:
+            self._commit_timer.cancel()
+        _LOGGER.warning("%s", message)
+        self._emit_error(message)
+        self._emit_notify(0)
 
     def _schedule_commit(self, session_id: str, revision: int) -> None:
         """Commit only after the hook's per-item datagrams have gone quiet."""
@@ -282,9 +396,56 @@ class MissionMenuListener:
             self._revision = snapshot.revision
             self._current_aircraft = snapshot.current_aircraft
             self._last_update_unix = time.time()
+            self._clear_transient_error_locked()
             received_at = self._last_update_unix
         self._persist(snapshot, received_at)
         self._emit_notify(len(snapshot.entries))
+
+    def _clear_transient_error_locked(self) -> None:
+        """Drop a staleness or overflow warning once a live snapshot commits again.
+
+        Prefix-scoped so a bind failure is never masked by a later commit.
+        """
+        if self._error is not None and self._error.startswith(_TRANSIENT_ERROR_PREFIXES):
+            self._error = None
+
+    def _check_staleness(self, now: float | None = None) -> None:
+        """Invalidate the settled map when hook heartbeats stop (DCS exit or crash).
+
+        Reuses the session-change invalidation semantics: handles, session, revision, and
+        ``current_aircraft`` are all cleared, so a resumed heartbeat — even at the same
+        session and revision (protocol-v7 re-send) — passes the revision floor and
+        re-establishes the map.
+
+        Args:
+            now: Monotonic timestamp to evaluate against; defaults to ``time.monotonic()``.
+                Injectable for deterministic tests.
+        """
+        tick = time.monotonic() if now is None else now
+        with self._lock:
+            if self._session_id is None:
+                return
+            last = self._last_datagram_monotonic
+            if last is None or tick - last <= self._stale_after_seconds:
+                return
+            message = (
+                f"{_LINK_LOST_MESSAGE}: no hook datagram for over "
+                f"{self._stale_after_seconds:.0f}s; F10 index cleared until DCS resumes"
+            )
+            self._menu = {}
+            self._entries = ()
+            self._ambiguous_labels = ()
+            self._session_id = None
+            self._revision = None
+            self._current_aircraft = None
+            self._pending = None
+            self._overflow_warned = None
+            self._error = message
+        if self._commit_timer is not None:
+            self._commit_timer.cancel()
+        _LOGGER.warning("%s", message)
+        self._emit_error(message)
+        self._emit_notify(0)
 
     def _emit_notify(self, count: int) -> None:
         """Invoke the update callback, guarding against a faulty consumer."""
@@ -341,8 +502,8 @@ def menu_file_path(data_dir: str) -> Path:
     return Path(data_dir) / _MENU_FILE
 
 
-def _parse_snapshot(data: bytes) -> _MenuSnapshot | None:
-    """Parse one current protocol snapshot, rejecting unstamped legacy messages."""
+def _decode_record(data: bytes) -> dict[str, object] | None:
+    """Decode one datagram into a current-protocol hook record, or ``None``."""
     try:
         record = json.loads(bytes(data).decode("utf-8"))
     except (UnicodeDecodeError, json.JSONDecodeError):
@@ -351,6 +512,30 @@ def _parse_snapshot(data: bytes) -> _MenuSnapshot | None:
         return None
     if record.get("protocol") != MENU_PROTOCOL_VERSION:
         return None
+    return record
+
+
+def _parse_overflow_marker(record: dict[str, object]) -> _OverflowMarker | None:
+    """Parse the v9 hook's oversized-snapshot marker; never yields a dispatchable map."""
+    if record.get("kind") != _OVERFLOW_KIND:
+        return None
+    session_id = record.get("session")
+    revision = record.get("revision")
+    payload_bytes = record.get("payload_bytes")
+    entry_count = record.get("entry_count")
+    if not isinstance(session_id, str) or not session_id:
+        return None
+    if not isinstance(revision, int) or isinstance(revision, bool) or revision < 0:
+        return None
+    if not isinstance(payload_bytes, int) or isinstance(payload_bytes, bool) or payload_bytes < 0:
+        return None
+    if not isinstance(entry_count, int) or isinstance(entry_count, bool) or entry_count < 0:
+        return None
+    return _OverflowMarker(session_id, revision, payload_bytes, entry_count)
+
+
+def _parse_snapshot(record: dict[str, object]) -> _MenuSnapshot | None:
+    """Parse a decoded hook record into a snapshot, rejecting malformed fields."""
     session_id = record.get("session")
     revision = record.get("revision")
     phase = record.get("phase")
@@ -427,7 +612,9 @@ def _coerce_path(raw: object) -> tuple[str, ...]:
 
 __all__ = [
     "DEFAULT_MENU_PORT",
+    "HEARTBEAT_INTERVAL_SECONDS",
     "MENU_PROTOCOL_VERSION",
+    "MENU_STALE_AFTER_SECONDS",
     "MissionMenuEntry",
     "MissionMenuHealth",
     "MissionMenuListener",

@@ -27,6 +27,7 @@ from vaivox.application.ports import (
     VocabularyGenerationResult,
     VocabularyGenerator,
 )
+from vaivox.domain.commands.model import CommandSurface
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -183,12 +184,23 @@ class RefreshMissionVocabulary:
         self._apply_mission_snapshot = apply_mission_snapshot
         self._verbose = verbose
         self._phrases: tuple[str, ...] = ()
+        self._surfaces: tuple[CommandSurface, ...] = ()
         self._verbose_logged = False
 
     def execute(self) -> MissionVocabularyRefreshResult:
-        """Refresh the mission overlay if the discovered F10 phrases changed."""
+        """Refresh the mission overlay if the discovered F10 surfaces changed.
+
+        The change signature is the full surface identity — label, menu path, action
+        index, and availability all participate — not just the recognition phrases. DCS
+        can rebuild the F10 menu with the same labels but different menu paths or
+        indices; the sink requires path equality at send time, so a phrase-only diff
+        would leave stale surfaces in the resolver and every dispatch rejected with no
+        self-heal. The user-facing count line still diffs on phrases, so the operator
+        report keeps its "N commands pulled, X new" semantics, and re-polling a truly
+        unchanged mission stays silent.
+        """
         snapshot = self._source.load()
-        changed = snapshot.phrases != self._phrases
+        changed = snapshot.phrases != self._phrases or snapshot.surfaces != self._surfaces
         self._log_verbose_if_enabled(snapshot, changed)
         if not changed:
             return MissionVocabularyRefreshResult(
@@ -202,6 +214,7 @@ class RefreshMissionVocabulary:
         previous_keys = {phrase.lower() for phrase in self._phrases}
         new_count = sum(1 for phrase in snapshot.phrases if phrase.lower() not in previous_keys)
         self._phrases = snapshot.phrases
+        self._surfaces = snapshot.surfaces
         live_phrases = self._apply_mission_snapshot(snapshot)
         mission_count = len(snapshot.phrases)
 

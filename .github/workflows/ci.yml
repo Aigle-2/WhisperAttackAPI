@@ -56,6 +56,12 @@ jobs:
       - name: Build plugin installer
         run: dotnet build plugin/VaivoxPluginInstaller/VaivoxPluginInstaller.csproj -c Release
 
+      # xunit tests for the plugin's pure return-channel logic (ADR-0006): BuildReply
+      # must reproduce the shared golden vectors (tests/contract/match_protocol_vectors.json)
+      # byte-for-byte. Targets net8.0, same SDK the build steps above already use.
+      - name: Test plugin (return-channel)
+        run: dotnet test plugin/VaivoxVAPlugin.Tests/VaivoxVAPlugin.Tests.csproj -c Release
+
       - name: Audit NuGet packages
         run: |
           dotnet list plugin/VaivoxVAPlugin/VaivoxVAPlugin.csproj package --vulnerable --include-transitive

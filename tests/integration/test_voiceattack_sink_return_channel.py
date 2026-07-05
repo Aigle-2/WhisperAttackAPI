@@ -2,10 +2,11 @@ r"""The VoiceAttack sink round-trips against a fake-plugin TCP server (ADR-0006)
 
 Layer-3 *plumbing* tests: the **real** :class:`VoiceAttackCommandSink` talks to a small
 fake-plugin TCP server on an ephemeral localhost port. They prove the socket client — the
-framing (read until ``\n``), the short read timeout, the best-effort fallback to ``None`` on
-every degraded path, the ``await_result`` fire-and-forget kill-switch, and the v1 UI
-surfacing of the match — independently of the wire-protocol parser and the learning logic
-(a full layer above). No microphone, no VoiceAttack, no Windows.
+framing (read until ``\n``), the short read timeout, the best-effort fallback to an unknown
+match on every degraded reply path, the ``delivered=False`` result on transport failure
+(Task 04), the ``await_result`` fire-and-forget kill-switch, and the v1 UI surfacing of the
+match — independently of the wire-protocol parser and the learning logic (a full layer
+above). No microphone, no VoiceAttack, no Windows.
 
 The fake plugin's "matched" / "not-found" replies are produced by
 :func:`~vaivox.infrastructure.voiceattack.protocol.build_reply`, the same serializer the
@@ -24,7 +25,7 @@ from typing import Any
 
 import pytest
 
-from vaivox.application.ports import StatusLevel
+from vaivox.application.ports import CommandDelivery, StatusLevel
 from vaivox.domain.telemetry.model import MatchOutcome
 from vaivox.infrastructure.voiceattack import protocol
 from vaivox.infrastructure.voiceattack.sink import VoiceAttackCommandSink
@@ -150,7 +151,9 @@ def test_matched_reply_yields_matchoutcome_true(reporter: FakeReporter) -> None:
         sink = _make_sink(plugin.port, reporter)
         outcome = sink.send("Tower, request taxi")
 
-    assert outcome == MatchOutcome(matched=True, resolved_command="Tower, request taxi")
+    assert outcome == CommandDelivery(
+        delivered=True, match=MatchOutcome(matched=True, resolved_command="Tower, request taxi")
+    )
     assert reporter.errors() == []
     # v1 UI surfacing: a same-text match reports "VoiceAttack matched: <command>".
     assert any("VoiceAttack matched: Tower, request taxi" in msg for msg in reporter.messages())
@@ -161,7 +164,9 @@ def test_not_found_reply_yields_matchoutcome_false(reporter: FakeReporter) -> No
         sink = _make_sink(plugin.port, reporter)
         outcome = sink.send("does not exist")
 
-    assert outcome == MatchOutcome(matched=False, resolved_command=None)
+    assert outcome == CommandDelivery(
+        delivered=True, match=MatchOutcome(matched=False, resolved_command=None)
+    )
     assert reporter.errors() == []
     # v1 UI surfacing: an unmatched command is surfaced as a warning, not silent.
     assert any(
@@ -183,7 +188,9 @@ def test_reply_split_across_packets_is_framed_to_newline(reporter: FakeReporter)
         sink = _make_sink(plugin.port, reporter)
         outcome = sink.send("Tower, request taxi")
 
-    assert outcome == MatchOutcome(matched=True, resolved_command="Tower, request taxi")
+    assert outcome == CommandDelivery(
+        delivered=True, match=MatchOutcome(matched=True, resolved_command="Tower, request taxi")
+    )
 
 
 def test_reply_with_trailing_bytes_after_newline_is_framed_to_first_line(
@@ -201,43 +208,47 @@ def test_reply_with_trailing_bytes_after_newline_is_framed_to_first_line(
         sink = _make_sink(plugin.port, reporter)
         outcome = sink.send("go")
 
-    assert outcome == MatchOutcome(matched=True, resolved_command="go")
+    assert outcome == CommandDelivery(
+        delivered=True, match=MatchOutcome(matched=True, resolved_command="go")
+    )
     assert reporter.errors() == []
 
 
-# -- degraded paths, all -> None ("unknown"), never an exception -------------------------
+# -- degraded reply paths, all -> unknown match, never an exception -----------------------
 
 
-def test_slow_reply_past_timeout_yields_none(reporter: FakeReporter) -> None:
-    # The plugin replies well after the sink's short read timeout: best-effort -> None.
+def test_slow_reply_past_timeout_yields_unknown_match(reporter: FakeReporter) -> None:
+    # The plugin replies well after the sink's short read timeout: best-effort -> unknown.
     with _server(_reply_slowly(_MATCHED_REPLY, delay=0.5)) as plugin:
         sink = _make_sink(plugin.port, reporter, read_timeout=0.1)
         outcome = sink.send("Tower, request taxi")
 
-    assert outcome is None
+    assert outcome == CommandDelivery(delivered=True, match=None)
     assert reporter.errors() == []  # a timeout is best-effort, not a reported error
 
 
-def test_garbage_reply_yields_none(reporter: FakeReporter) -> None:
+def test_garbage_reply_yields_unknown_match(reporter: FakeReporter) -> None:
     with _server(_reply_with(b"{not valid json at all\n")) as plugin:
         sink = _make_sink(plugin.port, reporter)
         outcome = sink.send("Tower, request taxi")
 
-    assert outcome is None
+    assert outcome == CommandDelivery(delivered=True, match=None)
     assert reporter.errors() == []
 
 
-def test_accept_then_close_without_reply_yields_none(reporter: FakeReporter) -> None:
+def test_accept_then_close_without_reply_yields_unknown_match(reporter: FakeReporter) -> None:
     with _server(_close_without_reply) as plugin:
         sink = _make_sink(plugin.port, reporter)
         outcome = sink.send("Tower, request taxi")
 
-    assert outcome is None
+    assert outcome == CommandDelivery(delivered=True, match=None)
     assert reporter.errors() == []  # EOF with no reply is unknown, not an error
 
 
-def test_connection_refused_yields_none_and_reports_error(reporter: FakeReporter) -> None:
+def test_connection_refused_yields_undelivered_and_reports_error(reporter: FakeReporter) -> None:
     # Bind+close a socket to obtain a port guaranteed to have nothing listening.
+    # Task 04: transport failure means the command never fired — delivered=False, so the
+    # dispatcher records a non-accepted dispatch instead of claiming success.
     with closing(socket.socket(socket.AF_INET, socket.SOCK_STREAM)) as probe:
         probe.bind((_HOST, 0))
         dead_port = probe.getsockname()[1]
@@ -245,26 +256,29 @@ def test_connection_refused_yields_none_and_reports_error(reporter: FakeReporter
     sink = _make_sink(dead_port, reporter)
     outcome = sink.send("Tower, request taxi")
 
-    assert outcome is None  # a network error never raises into the caller
+    assert outcome == CommandDelivery(delivered=False, match=None)  # never raises into caller
     assert reporter.errors()  # ... but it IS surfaced to the user as an error
 
 
-# -- fire-and-forget: await_result=False never reads, returns None fast ------------------
+# -- fire-and-forget: await_result=False never reads, reports unknown fast ----------------
 
 
 def test_fire_and_forget_does_not_read_reply(reporter: FakeReporter) -> None:
     # The plugin would reply "matched", but with await_result=False the sink must NOT read it
-    # and must return None (legacy behaviour, zero added latency).
+    # and must report an unknown match (legacy behaviour, zero added latency).
     with _server(_reply_with(_MATCHED_REPLY)) as plugin:
         sink = _make_sink(plugin.port, reporter, await_result=False)
         started = time.monotonic()
         outcome = sink.send("Tower, request taxi")
         elapsed = time.monotonic() - started
-        # Give the server thread a moment to record the request it accepted.
-        time.sleep(0.05)
+        # Wait (bounded) for the server thread to accept the backlogged connection and
+        # record the request — a fixed sleep here was a real observed timing flake.
+        deadline = time.monotonic() + 2.0
+        while not plugin.requests and time.monotonic() < deadline:
+            time.sleep(0.01)
         requests = list(plugin.requests)
 
-    assert outcome is None
+    assert outcome == CommandDelivery(delivered=True, match=None)
     assert requests == [b"Tower, request taxi"]  # the command WAS sent (request received)
     assert elapsed < 0.2  # returned promptly, no read-timeout wait
     # Success (not error) was reported even though no reply was read.

@@ -7,6 +7,7 @@ from pathlib import Path
 
 from vaivox.infrastructure.dcs.menu_listener import (
     MENU_PROTOCOL_VERSION,
+    MENU_STALE_AFTER_SECONDS,
     MissionMenuListener,
     menu_file_path,
 )
@@ -220,6 +221,244 @@ def test_lua_empty_table_encoding_is_accepted_as_an_empty_entry_list() -> None:
 
     assert listener.get_health().runtime_confirmed is True
     assert listener.get_menu() == {}
+
+
+def test_heartbeat_silence_invalidates_the_settled_map() -> None:
+    updates: list[int] = []
+    errors: list[str] = []
+    listener = MissionMenuListener(
+        port=0, debounce_seconds=0, on_update=updates.append, on_error=errors.append
+    )
+    listener._handle_datagram(_datagram([_entry("FLEX NORTH", 0)], aircraft="F-4E-45MC"))
+    assert listener.get_menu() == {"FLEX NORTH": 0}
+    base = listener._last_datagram_monotonic
+    assert base is not None
+
+    listener._check_staleness(now=base + MENU_STALE_AFTER_SECONDS + 0.1)
+
+    assert listener.get_menu() == {}
+    assert listener.get_entries() == ()
+    health = listener.get_health()
+    assert health.runtime_confirmed is False
+    assert health.session_id is None
+    assert health.revision is None
+    assert health.current_aircraft is None
+    assert health.error is not None and "DCS menu link lost" in health.error
+    assert updates == [1, 0]
+    assert len(errors) == 1 and "DCS menu link lost" in errors[0]
+
+
+def test_heartbeat_silence_warns_only_once() -> None:
+    errors: list[str] = []
+    updates: list[int] = []
+    listener = MissionMenuListener(
+        port=0, debounce_seconds=0, on_update=updates.append, on_error=errors.append
+    )
+    listener._handle_datagram(_datagram([_entry("FLEX NORTH", 0)]))
+    base = listener._last_datagram_monotonic
+    assert base is not None
+
+    listener._check_staleness(now=base + MENU_STALE_AFTER_SECONDS + 1)
+    listener._check_staleness(now=base + MENU_STALE_AFTER_SECONDS + 60)
+
+    assert len(errors) == 1
+    assert updates == [1, 0]
+
+
+def test_staleness_tick_within_ttl_keeps_the_map() -> None:
+    listener = MissionMenuListener(port=0, debounce_seconds=0)
+    listener._handle_datagram(_datagram([_entry("FLEX NORTH", 0)]))
+    base = listener._last_datagram_monotonic
+    assert base is not None
+
+    listener._check_staleness(now=base + MENU_STALE_AFTER_SECONDS - 1.0)
+
+    assert listener.get_menu() == {"FLEX NORTH": 0}
+    assert listener.get_health().runtime_confirmed is True
+
+
+def test_staleness_before_any_snapshot_is_a_no_op() -> None:
+    errors: list[str] = []
+    listener = MissionMenuListener(port=0, debounce_seconds=0, on_error=errors.append)
+
+    listener._check_staleness(now=1e9)
+
+    assert errors == []
+    assert listener.get_health().error is None
+
+
+def test_resumed_same_revision_heartbeat_is_reaccepted_after_ttl_invalidation() -> None:
+    # Protocol v7: the same DCS session re-sends the settled snapshot at the same revision
+    # every heartbeat, so recovery must not be blocked by the old revision floor.
+    listener = MissionMenuListener(port=0, debounce_seconds=0)
+    listener._handle_datagram(_datagram([_entry("DREAM 7", 3)], revision=7, phase="scan"))
+    base = listener._last_datagram_monotonic
+    assert base is not None
+    listener._check_staleness(now=base + MENU_STALE_AFTER_SECONDS + 1)
+    assert listener.get_menu() == {}
+
+    listener._handle_datagram(_datagram([_entry("DREAM 7", 3)], revision=7, phase="heartbeat"))
+
+    assert listener.get_menu() == {"DREAM 7": 3}
+    health = listener.get_health()
+    assert health.runtime_confirmed is True
+    assert health.revision == 7
+    assert health.error is None
+
+
+def test_duplicate_revision_heartbeat_refreshes_the_staleness_clock() -> None:
+    listener = MissionMenuListener(port=0, debounce_seconds=0)
+    heartbeat = _datagram([_entry("DREAM 7", 3)], revision=7, phase="heartbeat")
+    listener._handle_datagram(heartbeat)
+    listener._last_datagram_monotonic = 0.0
+
+    # Ignored for state (same revision), but it still proves the DCS link is alive.
+    listener._handle_datagram(heartbeat)
+
+    assert listener._last_datagram_monotonic is not None
+    assert listener._last_datagram_monotonic > 0.0
+    assert listener.get_menu() == {"DREAM 7": 3}
+
+
+def _overflow_marker(
+    *,
+    session: str = "dcs-session-1",
+    revision: int = 2,
+    payload_bytes: object = 70000,
+    entry_count: object = 900,
+) -> bytes:
+    return json.dumps(
+        {
+            "type": "vaivox.f10menu",
+            "protocol": MENU_PROTOCOL_VERSION,
+            "kind": "overflow",
+            "session": session,
+            "revision": revision,
+            "payload_bytes": payload_bytes,
+            "entry_count": entry_count,
+        }
+    ).encode("utf-8")
+
+
+def test_overflow_marker_invalidates_the_map_and_warns() -> None:
+    updates: list[int] = []
+    errors: list[str] = []
+    listener = MissionMenuListener(
+        port=0, debounce_seconds=0, on_update=updates.append, on_error=errors.append
+    )
+    listener._handle_datagram(_datagram([_entry("FLEX NORTH", 0)], aircraft="F-4E-45MC"))
+    assert listener.get_menu() == {"FLEX NORTH": 0}
+
+    listener._handle_datagram(_overflow_marker(revision=2))
+
+    assert listener.get_menu() == {}
+    assert listener.get_entries() == ()
+    health = listener.get_health()
+    assert health.runtime_confirmed is True  # the hook is alive, just undeliverable
+    assert health.revision == 2
+    assert health.current_aircraft is None
+    assert health.error is not None
+    assert "too large" in health.error
+    assert "70000 bytes" in health.error and "900 entries" in health.error
+    assert updates == [1, 0]
+    assert len(errors) == 1 and "too large" in errors[0]
+
+
+def test_overflow_marker_is_never_committed_as_a_snapshot() -> None:
+    listener = MissionMenuListener(port=0, debounce_seconds=0)
+
+    listener._handle_datagram(_overflow_marker())
+
+    assert listener.get_menu() == {}
+    assert listener.get_entries() == ()
+
+
+def test_overflow_marker_heartbeat_warns_once_per_revision() -> None:
+    errors: list[str] = []
+    updates: list[int] = []
+    listener = MissionMenuListener(
+        port=0, debounce_seconds=0, on_update=updates.append, on_error=errors.append
+    )
+
+    listener._handle_datagram(_overflow_marker(revision=2))
+    listener._handle_datagram(_overflow_marker(revision=2))  # 5s heartbeat re-send
+    listener._handle_datagram(_overflow_marker(revision=2))
+    assert len(errors) == 1
+    assert updates == [0]
+
+    listener._handle_datagram(_overflow_marker(revision=3))  # a new oversized mutation
+    assert len(errors) == 2
+
+
+def test_overflow_marker_stamps_liveness_so_the_ttl_does_not_fire_on_top() -> None:
+    errors: list[str] = []
+    listener = MissionMenuListener(port=0, debounce_seconds=0, on_error=errors.append)
+    listener._handle_datagram(_overflow_marker(revision=2))
+    base = listener._last_datagram_monotonic
+    assert base is not None
+
+    # Duplicate heartbeat marker: ignored for state/warning, but refreshes the clock.
+    listener._last_datagram_monotonic = 0.0
+    listener._handle_datagram(_overflow_marker(revision=2))
+    assert listener._last_datagram_monotonic is not None
+    assert listener._last_datagram_monotonic > 0.0
+
+    # Within the TTL no link-lost warning stacks on top of the overflow warning.
+    listener._check_staleness(now=listener._last_datagram_monotonic + 1.0)
+    assert len(errors) == 1 and "too large" in errors[0]
+
+
+def test_fitting_snapshot_after_overflow_recovers_and_clears_the_warning() -> None:
+    listener = MissionMenuListener(port=0, debounce_seconds=0)
+    listener._handle_datagram(_overflow_marker(revision=2))
+    assert listener.get_health().error is not None
+
+    listener._handle_datagram(_datagram([_entry("FLEX NORTH", 0)], revision=3))
+
+    assert listener.get_menu() == {"FLEX NORTH": 0}
+    assert listener.get_health().error is None
+
+
+def test_stale_overflow_marker_older_than_the_committed_revision_is_ignored() -> None:
+    errors: list[str] = []
+    listener = MissionMenuListener(port=0, debounce_seconds=0, on_error=errors.append)
+    listener._handle_datagram(_datagram([_entry("FLEX NORTH", 0)], revision=5))
+    listener._last_datagram_monotonic = 0.0
+
+    listener._handle_datagram(_overflow_marker(revision=4))
+
+    assert listener.get_menu() == {"FLEX NORTH": 0}
+    assert errors == []
+    assert listener._last_datagram_monotonic is not None
+    assert listener._last_datagram_monotonic > 0.0  # still proves the hook is alive
+
+
+def test_overflow_marker_rewarns_after_a_ttl_invalidation() -> None:
+    errors: list[str] = []
+    listener = MissionMenuListener(port=0, debounce_seconds=0, on_error=errors.append)
+    listener._handle_datagram(_overflow_marker(revision=2))
+    base = listener._last_datagram_monotonic
+    assert base is not None
+    listener._check_staleness(now=base + MENU_STALE_AFTER_SECONDS + 1)
+    assert len(errors) == 2  # overflow, then link lost
+
+    listener._handle_datagram(_overflow_marker(revision=2))
+
+    assert len(errors) == 3
+    health = listener.get_health()
+    assert health.error is not None and "too large" in health.error
+
+
+def test_malformed_overflow_marker_is_ignored() -> None:
+    errors: list[str] = []
+    listener = MissionMenuListener(port=0, debounce_seconds=0, on_error=errors.append)
+
+    listener._handle_datagram(_overflow_marker(payload_bytes="huge"))
+    listener._handle_datagram(_overflow_marker(entry_count=True))
+    listener._handle_datagram(_overflow_marker(revision=-1))
+
+    assert errors == []
+    assert listener.get_health().runtime_confirmed is False
 
 
 def test_menu_file_path_is_in_the_data_dir() -> None:

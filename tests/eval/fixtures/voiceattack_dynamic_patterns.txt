@@ -1,0 +1,4 @@
+# Frozen VoiceAttack dynamic profile patterns for the dynamic-matcher eval (ADR-0008).
+# Reproducibility requires this never change implicitly.
+[WSO; Wizzo; Boots;] [Set; Select] TACAN [channel] [zero;0;1] [0..9] [0..9] [X-ray; Yankee]
+[WSO; Wizzo; Boots;] Radar Focus Target [1..20]

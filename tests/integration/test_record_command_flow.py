@@ -594,7 +594,9 @@ def test_dynamic_voiceattack_pattern_dispatches_concrete_profile_phrase():
     )
     use_case, _reporter, telemetry = _make_stop(
         FakeRecorder(),
-        FakeSpeechToText(text="Tune TACAN one two"),
+        # A complete, ordered utterance for the pattern: the matcher only resolves
+        # exhaustive matches now — partial evidence falls through (safety contract).
+        FakeSpeechToText(text="Set TACAN channel one two X-ray"),
         command_sink=command_sink,
         surface_matcher=matcher,
         config=FakeConfig(fuzzy_words=[]),

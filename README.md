@@ -392,7 +392,7 @@ the per-user structured vocabulary under `%LOCALAPPDATA%\VAIVOX` and apply immed
 
 ---
 
-## Running the Whisper Server
+## Running VAIVOX
 
 Double click the `VAIVOX.exe` file or shortcut. This will open an application window and start the server.
 
@@ -410,17 +410,20 @@ Loading STT backend (elevenlabs) ...
 Server started and listening on 127.0.0.1:65432...
 ```
 
-![whisperattack_voiceattack](./screenshots/WhisperAttack%20UI%20and%20VoiceAttack.png)
+> The screenshots below predate the VAIVOX rebrand and still show the WhisperAttack
+> branding; the workflow they illustrate is unchanged.
+
+![VAIVOX UI and VoiceAttack](./screenshots/WhisperAttack%20UI%20and%20VoiceAttack.png)
 
 A VAIVOX icon will be placed in your Windows system tray. Right-clicking this will give options to show the VAIVOX window, or to exit the application.
 
-![whisperattack_systemtrayicon](./screenshots/WhisperAttack%20system%20tray.png)
+![VAIVOX system tray icon](./screenshots/WhisperAttack%20system%20tray.png)
 
 Closing VoiceAttack will also stop and close VAIVOX.
 
 **NOTE:** There may be a slow startup time for the Whisper Model to download. This process only needs to take place once (unless you change the Whisper Model to be used)
 
-The Whisper server will output logs to the `C:\Users\username\AppData\Local\VAIVOX\VAIVOX.log` file.
+VAIVOX will output logs to the `C:\Users\username\AppData\Local\VAIVOX\VAIVOX.log` file.
 
 ---
 
@@ -486,7 +489,7 @@ Start VAIVOX Recording
 
 Assign a joystick or key press to this command (e.g., "Joystick Button 14 (pressed)").
 
-![Whisperattackreadme](https://github.com/user-attachments/assets/ee96bc06-8fe6-45b0-9999-076eb0e0cc00)
+![Start recording command setup (screenshot predates the VAIVOX rebrand)](https://github.com/user-attachments/assets/ee96bc06-8fe6-45b0-9999-076eb0e0cc00)
 
 #### Another Command for "Stop VAIVOX Recording":
 
@@ -498,7 +501,7 @@ Stop VAIVOX Recording
 
 Assign the same joystick button but check **"Shortcut is invoked only when released."**
 
-![Whisperattackreadme1](https://github.com/user-attachments/assets/9c84d4f8-00c0-4525-8cda-0c0ddda24298)
+![Stop recording command setup (screenshot predates the VAIVOX rebrand)](https://github.com/user-attachments/assets/9c84d4f8-00c0-4525-8cda-0c0ddda24298)
 
 ---
 ## Adding new word mappings
@@ -507,7 +510,7 @@ Word mappings can be added to VAIVOX so that when these words are found within t
 
 Click the Add word mapping button to open this configuration screen. Multiple aliases can be entered, separated by semicolons, for a single replacement.
 
-![whisperattack_addwordmapping](./screenshots/WhisperAttack%20add%20new%20word%20mapping.png)
+![VAIVOX add new word mapping (screenshot predates the VAIVOX rebrand)](./screenshots/WhisperAttack%20add%20new%20word%20mapping.png)
 
 ---
 ## Clipboard & DCS Kneeboard Integration - Optional

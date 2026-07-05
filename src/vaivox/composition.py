@@ -521,6 +521,45 @@ def build_telemetry_sink(config: VaivoxConfiguration) -> TelemetrySink:
     return NullTelemetrySink()
 
 
+def resolve_snap_thresholds(
+    config: VaivoxConfiguration,
+    reporter: StatusReporter | None = None,
+) -> tuple[float, float, float]:
+    """Resolve the three snap-band thresholds with a cross-field validity guard.
+
+    ``snap_high`` / ``snap_low`` / ``snap_margin`` are each range-validated by
+    :meth:`~vaivox.infrastructure.config.settings.VaivoxConfiguration.get_float_setting`,
+    but an *inverted* band (``snap_low >= snap_high``) would silently erase the abstain
+    band — killing near-miss capture and the ADR-0006 learning signal. When the
+    combination is invalid, the **whole band set** falls back to the eval-calibrated
+    defaults (mixing one custom field with defaults could itself be inconsistent) and a
+    warning names the offending values.
+
+    Args:
+        config: The effective application configuration.
+        reporter: Optional status reporter to surface the warning to the operator; the
+            warning is always logged.
+
+    Returns:
+        The ``(high, low, margin)`` thresholds — the configured values when consistent,
+        otherwise the defaults for all three.
+    """
+    high = config.get_float_setting("snap_high", DEFAULT_HIGH, min_value=0.0, max_value=100.0)
+    low = config.get_float_setting("snap_low", DEFAULT_LOW, min_value=0.0, max_value=100.0)
+    margin = config.get_float_setting("snap_margin", DEFAULT_MARGIN, min_value=0.0, max_value=100.0)
+    if low >= high:
+        message = (
+            f"Invalid snap thresholds: snap_low ({low}) >= snap_high ({high}) would disable "
+            f"the abstain band. Using defaults for the whole band set "
+            f"(snap_high={DEFAULT_HIGH}, snap_low={DEFAULT_LOW}, snap_margin={DEFAULT_MARGIN})."
+        )
+        _LOGGER.warning(message)
+        if reporter is not None:
+            reporter.report(message, StatusLevel.WARNING)
+        return DEFAULT_HIGH, DEFAULT_LOW, DEFAULT_MARGIN
+    return high, low, margin
+
+
 def build_phrase_snapper(
     config: VaivoxConfiguration,
     recorder: AudioRecorder,
@@ -560,11 +599,7 @@ ReloadablePhraseSnapper` so a regenerated index can be swapped in at idle withou
     # eval-calibrated constants. The same builder seeds the initial snapper and every
     # hot-reload, so a regenerated index keeps the configured calibration (ADR-0009).
     def build(index: Sequence[str]) -> PhraseSnapper:
-        high = config.get_float_setting("snap_high", DEFAULT_HIGH, min_value=0.0, max_value=100.0)
-        low = config.get_float_setting("snap_low", DEFAULT_LOW, min_value=0.0, max_value=100.0)
-        margin = config.get_float_setting(
-            "snap_margin", DEFAULT_MARGIN, min_value=0.0, max_value=100.0
-        )
+        high, low, margin = resolve_snap_thresholds(config, reporter)
         return PhraseSnapper(index, high=high, low=low, margin=margin)
 
     def announce_reload(count: int) -> None:
@@ -588,11 +623,7 @@ def build_command_surface_resolver(
     entries = load_command_catalog(config.app_data_location, phrases)
 
     def build(index: Sequence[CommandSurface]) -> VoiceAttackDynamicCommandMatcher:
-        high = config.get_float_setting("snap_high", DEFAULT_HIGH, min_value=0.0, max_value=100.0)
-        low = config.get_float_setting("snap_low", DEFAULT_LOW, min_value=0.0, max_value=100.0)
-        margin = config.get_float_setting(
-            "snap_margin", DEFAULT_MARGIN, min_value=0.0, max_value=100.0
-        )
+        high, low, margin = resolve_snap_thresholds(config)
         return VoiceAttackDynamicCommandMatcher(
             CommandSurfaceResolver(index, high=high, low=low, margin=margin),
             get_current_aircraft,

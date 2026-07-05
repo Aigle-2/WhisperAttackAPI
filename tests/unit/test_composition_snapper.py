@@ -8,8 +8,14 @@ from vaivox.composition import (
     _mission_keyterms_from_phrases,
     _voiceattack_surfaces,
     build_phrase_snapper,
+    resolve_snap_thresholds,
 )
-from vaivox.domain.reconciliation.snapper import SnapDecision
+from vaivox.domain.reconciliation.snapper import (
+    DEFAULT_HIGH,
+    DEFAULT_LOW,
+    DEFAULT_MARGIN,
+    SnapDecision,
+)
 from vaivox.infrastructure.config.settings import VaivoxConfiguration
 from vaivox.infrastructure.ui.commands_window import (
     display_command_entry,
@@ -55,6 +61,67 @@ def test_snap_threshold_setting_can_be_changed_and_reapplied(tmp_path) -> None:
 
     assert applied is True
     assert snapper.snap(command).decision is SnapDecision.SNAPPED
+
+
+def _config_with_settings(tmp_path, settings_text: str) -> VaivoxConfiguration:
+    app_dir = tmp_path / "app"
+    data_dir = tmp_path / "data"
+    app_dir.mkdir()
+    data_dir.mkdir()
+    (app_dir / "settings.cfg").write_text(settings_text, encoding="utf-8")
+    return VaivoxConfiguration(str(app_dir), str(data_dir))
+
+
+def test_resolve_snap_thresholds_uses_consistent_configured_values(tmp_path) -> None:
+    config = _config_with_settings(tmp_path, "snap_high=85.0\nsnap_low=55.0\nsnap_margin=10.0\n")
+
+    assert resolve_snap_thresholds(config) == (85.0, 55.0, 10.0)
+
+
+def test_inverted_snap_band_falls_back_to_defaults_for_the_whole_set(tmp_path) -> None:
+    # snap_low >= snap_high would erase the abstain band (no near-miss capture), so the
+    # WHOLE band set reverts to the defaults — including the otherwise-valid margin.
+    config = _config_with_settings(tmp_path, "snap_high=60.0\nsnap_low=90.0\nsnap_margin=5.0\n")
+    reporter = FakeReporter()
+
+    thresholds = resolve_snap_thresholds(config, reporter)
+
+    assert thresholds == (DEFAULT_HIGH, DEFAULT_LOW, DEFAULT_MARGIN)
+    assert len(reporter.lines) == 1
+    message, _level = reporter.lines[0]
+    assert "snap_low (90.0) >= snap_high (60.0)" in message
+
+
+def test_equal_snap_bounds_also_fall_back_to_defaults(tmp_path) -> None:
+    config = _config_with_settings(tmp_path, "snap_high=75.0\nsnap_low=75.0\n")
+
+    assert resolve_snap_thresholds(config) == (DEFAULT_HIGH, DEFAULT_LOW, DEFAULT_MARGIN)
+
+
+def test_inverted_snap_band_falls_back_on_hot_reload(tmp_path) -> None:
+    # The guard lives in the shared builder, so a hot-reload with a freshly inverted
+    # band also reverts to the defaults instead of silently disabling abstain.
+    app_dir = tmp_path / "app"
+    data_dir = tmp_path / "data"
+    app_dir.mkdir()
+    data_dir.mkdir()
+    (app_dir / "settings.cfg").write_text("snap_high=88.0\n", encoding="utf-8")
+    (data_dir / PHRASE_INDEX_FILE).write_text("Remove the Wheelchocks\n", encoding="utf-8")
+    config = VaivoxConfiguration(str(app_dir), str(data_dir))
+    reporter = FakeReporter()
+    snapper = build_phrase_snapper(config, FakeRecorder(), reporter)
+    command = "Chief remove the wheel chocks"
+
+    assert snapper.snap(command).decision is SnapDecision.SNAPPED
+
+    config.set_custom_settings({"snap_low": "99.0"})
+    applied = snapper.rebuild_current()
+
+    assert applied is True
+    # Defaults restored (high=90) -> the near-exact phrase abstains again, and the
+    # abstain band is intact rather than erased by snap_low=99.
+    assert snapper.snap(command).decision is SnapDecision.ABSTAINED
+    assert any("snap_low" in message for message, _ in reporter.lines)
 
 
 def test_phrase_index_merge_keeps_permanent_and_mission_entries_distinct() -> None:

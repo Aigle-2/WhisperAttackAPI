@@ -65,6 +65,27 @@ class AudioRecorder(Protocol):
         """Stop capturing and return the recorded file path, or ``None`` if empty."""
 
 
+@dataclass(frozen=True)
+class CommandDelivery:
+    """The result of handing a command to VoiceAttack: delivery plus match outcome.
+
+    Distinguishes the two very different "no match outcome" situations (ADR-0006): a
+    command that *reached* VoiceAttack but whose match result is unknown (an un-rebuilt
+    plugin, a slow or malformed reply, fire-and-forget) versus a command that **could not
+    be delivered at all** — the dispatch did not happen, so telemetry must not record it
+    as accepted.
+
+    Attributes:
+        delivered: ``True`` when the command reached VoiceAttack (whatever the plugin then
+            replied); ``False`` when it could not be delivered — the command never fired.
+        match: The plugin's match outcome, or ``None`` when unknown. Always ``None`` when
+            ``delivered`` is ``False`` (an undelivered command has no match outcome).
+    """
+
+    delivered: bool
+    match: MatchOutcome | None = None
+
+
 @runtime_checkable
 class CommandSink(Protocol):
     """Driven port: dispatch a static command phrase to VoiceAttack.
@@ -76,18 +97,22 @@ class CommandSink(Protocol):
     commands, so they would never match here.
     """
 
-    def send(self, command: str) -> MatchOutcome | None:
-        """Send ``command`` to VoiceAttack and return its match outcome (ADR-0006).
+    def send(self, command: str) -> CommandDelivery:
+        """Send ``command`` to VoiceAttack and return the delivery result (ADR-0006).
 
         The dispatch is synchronous request/response on one connection: the adapter sends
         the command, then reads the plugin's reply back on the *same* socket.
 
         Returns:
-            The :class:`~vaivox.domain.telemetry.model.MatchOutcome` the plugin reported,
-            or ``None`` when the outcome is **unknown** — no reply (a pre-return-channel
-            plugin that closes the socket), a read timeout, or a malformed reply. A
-            ``None`` outcome is recorded as unknown telemetry and never stamps vocabulary
-            usage, so the routing flow degrades cleanly against an un-rebuilt plugin.
+            A :class:`CommandDelivery`. ``delivered`` is ``False`` when the command could
+            not be handed to VoiceAttack at all (the dispatch never happened); it is never
+            raised as an exception, so the caller is never blocked. When delivered,
+            ``match`` is the :class:`~vaivox.domain.telemetry.model.MatchOutcome` the
+            plugin reported, or ``None`` when the outcome is **unknown** — no reply (a
+            pre-return-channel plugin that closes the socket), a read timeout, or a
+            malformed reply. An unknown outcome is recorded as unknown telemetry and never
+            stamps vocabulary usage, so the routing flow degrades cleanly against an
+            un-rebuilt plugin.
         """
 
 

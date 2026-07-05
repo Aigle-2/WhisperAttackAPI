@@ -1,13 +1,15 @@
 """Tests for the JSONL vocabulary repository adapter (ADR-0004).
 
 Exercises the source/usage split, the join on ``id``, hot usage stamping, additive
-seeding, eviction write-back, and graceful degradation — all against a tmp data dir so
-nothing touches the real per-user directory.
+seeding, eviction write-back, graceful degradation, and writer serialization under
+concurrency — all against a tmp data dir so nothing touches the real per-user
+directory.
 """
 
 from __future__ import annotations
 
 import json
+import threading
 from datetime import datetime
 
 from vaivox.application.ports import VocabularyRepository
@@ -263,3 +265,61 @@ def test_mark_used_spans_kinds(tmp_path) -> None:
 
     assert repo.load(VocabularyKind.FUZZY_WORD)[0].usage.hits == 1
     assert repo.load(VocabularyKind.WORD_MAPPING)[0].usage.hits == 1
+
+
+# -- writer serialization under concurrency ---------------------------------------------
+
+
+def _run_threads(*targets) -> list[BaseException]:
+    """Run each target on its own thread, joining all; return the errors raised."""
+    errors: list[BaseException] = []
+
+    def _guarded(target) -> None:
+        try:
+            target()
+        except BaseException as error:  # surface anything, incl. asserts, to the test
+            errors.append(error)
+
+    threads = [threading.Thread(target=_guarded, args=(target,)) for target in targets]
+    for thread in threads:
+        thread.start()
+    for thread in threads:
+        thread.join(timeout=30)
+    assert not any(thread.is_alive() for thread in threads), "worker thread hung"
+    return errors
+
+
+def test_concurrent_add_and_mark_used_lose_nothing(tmp_path) -> None:
+    """Hammering add + mark_used across threads must not lose entries or stamps.
+
+    Two adder threads append disjoint entries while a third stamps usage on a
+    pre-existing entry. Without the internal repository lock the interleaved
+    read-modify-write cycles drop entries (last writer wins on the source) and
+    lose hit stamps (last writer wins on the sidecar).
+    """
+    repo = JsonlVocabularyRepository(str(tmp_path))
+    repo.add(_entry("hot"), datetime(2026, 1, 1))
+    operations = 12
+
+    def make_adder(prefix: str):
+        def adder() -> None:
+            for index in range(operations):
+                repo.add(_entry(f"{prefix}-{index}"), _NOW)
+
+        return adder
+
+    def stamper() -> None:
+        for _ in range(operations):
+            repo.mark_used(["hot"], _NOW)
+
+    errors = _run_threads(make_adder("alpha"), make_adder("bravo"), stamper)
+
+    assert errors == []
+    by_id = {governed.id: governed for governed in repo.load(_KIND)}
+    # Every concurrent add survived (no last-writer-wins drop)...
+    assert len(by_id) == 2 * operations + 1
+    for prefix in ("alpha", "bravo"):
+        assert all(f"{prefix}-{index}" in by_id for index in range(operations))
+    # ...and every concurrent usage stamp survived.
+    assert by_id["hot"].usage.hits == operations
+    assert by_id["hot"].usage.last_used == _NOW

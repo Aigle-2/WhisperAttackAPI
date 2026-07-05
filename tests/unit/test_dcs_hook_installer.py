@@ -27,7 +27,7 @@ def _panel(tmp_path: Path, content: str = _STOCK) -> Path:
 
 def test_render_hook_includes_port_type_and_markers() -> None:
     lua = render_hook(33493)
-    assert "VAIVOX_F10_HOOK v8" in lua
+    assert "VAIVOX_F10_HOOK v9" in lua
     assert "BEGIN" in lua and "END" in lua
     assert "33493" in lua
     assert "vaivox.f10menu" in lua
@@ -66,6 +66,20 @@ def test_render_hook_scans_the_same_menu_tree_vaicom_exports() -> None:
     assert "scan_node(item.submenu" in lua
     assert "base.vaicom.init.start = function" in lua
     assert "Gui.AddUpdateCallback(poll_menu)" in lua
+
+
+def test_render_hook_sends_an_overflow_marker_instead_of_an_oversized_snapshot() -> None:
+    """An oversized payload must never be sent truncated; the marker fails loud (Task 10)."""
+    lua = render_hook(33493)
+
+    assert "local max_datagram_bytes = 65000" in lua
+    assert "#payload > max_datagram_bytes" in lua
+    assert 'kind = "overflow"' in lua
+    assert "payload_bytes = #payload" in lua
+    assert "entry_count = #entries" in lua
+    # The heartbeat path re-enters publish(), so an oversized settled menu keeps
+    # re-sending the marker while the DCS log report is deduplicated per revision.
+    assert "if revision ~= last_overflow_report then" in lua
 
 
 def test_render_hook_does_not_replace_callbacks_dcs_may_have_cached() -> None:

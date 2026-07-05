@@ -89,7 +89,7 @@ class VaivoxApp:
         self.palette = palette
 
         custom_font = font.Font(family="GG Sans", size=11)
-        style = Style()  # type: ignore[no-untyped-call]
+        style = Style()
         self._configure_window_styles(style, custom_font, palette)
         self.window.configure(background=palette["background"])
         self.window.minsize(940, 620)

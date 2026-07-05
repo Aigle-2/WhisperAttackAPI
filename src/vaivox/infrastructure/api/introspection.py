@@ -54,6 +54,9 @@ _LOCALHOST_NAMES = {"localhost"}
 #: POST paths for the gated mutating actions (ADR-0010), 403 unless actions are enabled.
 _ACTION_PATHS = frozenset({"/vocabulary/reload", "/vocabulary/generate", "/reconcile/simulate"})
 
+#: Upper bound on how many unread request-body bytes a handler discards before replying.
+_MAX_DRAIN_BYTES = 1 << 20
+
 
 def _is_loopback_host(host: str) -> bool:
     """Return whether ``host`` names a local loopback bind address."""
@@ -111,6 +114,27 @@ class _IntrospectionRequestHandler(BaseHTTPRequestHandler):
         if not token:
             return True
         return self.headers.get("Authorization") == f"Bearer {token}"
+
+    def _drain_request_body(self) -> None:
+        """Discard an unread request body before replying.
+
+        Closing the connection while unread request bytes remain in the socket buffer
+        makes the OS send a TCP reset instead of a clean FIN (observed on Windows), which
+        can destroy the in-flight response before the client reads it — the client then
+        sees ``ConnectionAbortedError`` instead of the HTTP status. Every POST path that
+        does not consume the body calls this first. The drain is capped at
+        :data:`_MAX_DRAIN_BYTES` so an absurd ``Content-Length`` cannot stall the handler.
+        """
+        try:
+            remaining = int(self.headers.get("Content-Length", "0"))
+        except ValueError:
+            return
+        remaining = min(remaining, _MAX_DRAIN_BYTES)
+        while remaining > 0:
+            chunk = self.rfile.read(min(remaining, 65536))
+            if not chunk:
+                return
+            remaining -= len(chunk)
 
     def _send_json(self, status: HTTPStatus, payload: dict[str, object]) -> None:
         body = json.dumps(payload).encode("utf-8")
@@ -172,6 +196,7 @@ class _IntrospectionRequestHandler(BaseHTTPRequestHandler):
 
     def do_POST(self) -> None:
         if not self._authorized():
+            self._drain_request_body()
             self._send_json(HTTPStatus.UNAUTHORIZED, {"error": "unauthorized"})
             return
         path = urlsplit(self.path).path
@@ -185,17 +210,21 @@ class _IntrospectionRequestHandler(BaseHTTPRequestHandler):
             self._handle_action(path)
             return
 
+        self._drain_request_body()
         self._send_json(HTTPStatus.NOT_FOUND, {"error": "not found"})
 
     def _handle_action(self, path: str) -> None:
         """Dispatch a gated mutating action (ADR-0010); 403 when actions are disabled."""
         if not self._api.actions_enabled:
+            self._drain_request_body()
             self._send_json(HTTPStatus.FORBIDDEN, {"error": "mutating actions disabled"})
             return
         if path == "/vocabulary/reload":
+            self._drain_request_body()
             self._send_json(HTTPStatus.OK, asdict(self._api.reload_vocabulary.execute()))
             return
         if path == "/vocabulary/generate":
+            self._drain_request_body()
             result = self._api.refresh_vocabulary.execute(force=True)
             self._send_json(HTTPStatus.OK, asdict(result))
             return
@@ -220,6 +249,7 @@ class _IntrospectionRequestHandler(BaseHTTPRequestHandler):
             self._send_json(HTTPStatus.BAD_REQUEST, {"error": "invalid Content-Length"})
             return None
         if content_length > self._api.max_post_bytes:
+            self._drain_request_body()
             self._send_json(HTTPStatus.REQUEST_ENTITY_TOO_LARGE, {"error": "payload too large"})
             return None
         raw_body = self.rfile.read(content_length) if content_length else b""

@@ -52,10 +52,10 @@ but never anything that does I/O (sockets, files, mic, network, UI).
   VAIVOX. The C# plugin moved to `plugin/VaivoxVAPlugin/` with a fresh GUID. VAICOM-
   derived data is no longer shipped (ADR-0005): the loader reads a locally-generated
   file from `%LOCALAPPDATA%\VAIVOX` and falls back to a generic non-VAICOM seed.
-  *Deferred follow-ups:* the in-app "Refresh VAICOM vocabulary" **button** (auto-discovery,
-  the generator, and ADR-0005 **background** generation on first run now all exist — see
-  Phase 5; the button is a thin `RefreshVocabulary.execute(force=True)` call); and the C#
-  `dotnet` build / `.vap` re-point (verified by hand, not in CI).
+  The in-app "Refresh vocabulary" **button** ships (`infrastructure/ui/app.py`, a thin
+  `RefreshVocabulary.execute(force=True)` call on a daemon thread); the C# plugin builds
+  **and tests** in CI (`plugin-build` job). *Deferred follow-up:* the `.vap` re-point
+  (verified by hand, not in CI — `.vap` exports are binary).
 - **Phase 5** 🚧 (in progress) the reconciliation features, on clean seams:
   - **A — Governance** (ADR-0004) ✅ core: `domain/vocabulary/` `VocabularyEntry` +
     `VocabularyGovernor` (rank by recency/hits, LRU eviction with DEFAULT protection +
@@ -78,21 +78,28 @@ but never anything that does I/O (sockets, files, mic, network, UI).
     (unit-tested on synthetic fixtures; end-to-end needs a real install). The `HIGH` /
     `LOW` / `MARGIN` thresholds are overridable in `settings.cfg` (`snap_high` / `snap_low`
     / `snap_margin`); the composition injects the builder so a hot-reload keeps the
-    calibration. *Deferred:* recipient segmentation.
+    calibration. An inverted band set (`snap_low >= snap_high`) would silently disable the
+    abstain band, so `resolve_snap_thresholds` (composition) reverts the whole set to the
+    eval-calibrated defaults with a warning — on the initial build and every hot-reload.
+    *Deferred:* recipient segmentation.
   - **Background vocabulary generation** (ADR-0005) ✅: `RefreshVocabulary`
     (`application/refresh_vocabulary.py`) over the `VocabularyGenerator` port +
     `VaicomVocabularyGenerator` adapter (lazy/defensive wrap of the `tools/` generator)
     runs on a daemon thread at startup — regenerates when missing/stale (outputs absent or
     install sources newer), reports status, and **hot-applies** the new phrase index via
-    the reload seam below. *Deferred:* the UI "Refresh" button (`force=True`); bundling the
-    generator into the frozen build; live keyterm reload (STT loads keyterms at startup).
+    the reload seam below. The generator is **bundled** in the frozen build
+    (`infrastructure/vocabulary/vaicom_generator_core.py`, wrapped by
+    `vaicom_generator.py`) and the UI "Refresh" button exists (see Phase 4).
+    *Deferred:* live keyterm reload (STT loads keyterms at startup).
   - **Reload model** (ADR-0009) ✅ phrase index: an idle-gated atomic swap — the generic
     `IdleGatedSwap[T]` + `ReloadablePhraseSnapper` (`infrastructure/reload/`) swap a
     regenerated phrase index in **only when not recording** (never mid-utterance), behind
     the new `application.ports.PhraseMatcher` port, reporting "Vocabulary refreshed: N
     phrases"; exposed on `WiredApp.phrase_snapper` for a reload trigger. The eval stays on
-    a frozen `PhraseSnapper` (no leak). *Deferred:* the vocabulary swap (waits on the
-    pipeline reading vocab from `VocabularyRepository`), the LRU pass, and the file-watch.
+    a frozen `PhraseSnapper` (no leak). A vocabulary swap is no longer needed: the pipeline
+    reads word-mappings/fuzzy **live** from `VocabularyRepository`
+    (`RepositoryReconciliationVocabulary`, projected at read time), so repository writes are
+    visible on the next utterance. *Deferred:* the LRU pass and the file-watch.
   - **Command browser + mission pull log** (UI) ✅: a toolbar **Commands** button opens a
     non-modal window (`infrastructure/ui/commands_window.py`) with **Core** and **F10** tabs
     — the live permanent vocabulary (`WiredApp.get_core_phrases`) and the mission F10 overlay
@@ -101,7 +108,9 @@ but never anything that does I/O (sockets, files, mic, network, UI).
     polls its source so a vocabulary refresh or an F10 poll updates it in place. The mission
     F10 poll (`RefreshMissionVocabulary`) reports a **count-only** line on each changed pull
     — `N commands pulled, X new (M total)` — diffing against the previous poll so re-polling
-    the same mission stays quiet; the overlay is scoped to the latest `Mission title:` block
+    the same mission stays quiet; the change signature keys on **full surface identity**
+    (label + menu path + action index + availability), so a path/index-only menu rebuild
+    re-applies to the resolver (self-heal) while the user-facing counts stay phrase-based; the overlay is scoped to the latest `Mission title:` block
     in the log (`mission_f10.py`), with a whole-log fallback when that block holds no F10 so
     the current mission's commands still surface across a restart. A `mission_f10_verbose_logging`
     setting (Settings window toggle) makes each poll emit a detailed diagnostic block —
@@ -125,7 +134,10 @@ but never anything that does I/O (sockets, files, mic, network, UI).
     whole utterance, except for the exact anchored grammar `Set call sign|callsign <label>`,
     which may select a unique nonnumeric live F10 label (`Set call sign Chaos` → `Chaos`).
     This does not admit trailing composite digits, so `DREAM 7` wins inside a clearance call
-    and an embedded `7` cannot hijack it.
+    and an embedded `7` cannot hijack it. In the exact phase an **unavailable** F10 surface
+    no longer shadows a same-name exact static command — the resolver falls through to the
+    available VoiceAttack match; REJECTED stays terminal only when no alternative exists
+    (F10 fail-closed intact).
     Static commands dispatch their command name through the
     VoiceAttack sink; live F10 surfaces fire DCS `missionCommands.doAction(ActionIndex)` over
     a UDP datagram (`UdpVaicomF10ActionSink` → `127.0.0.1:33491`, settings
@@ -140,7 +152,13 @@ but never anything that does I/O (sockets, files, mic, network, UI).
     Snapshots carry a DCS-process session id and menu revision; v7 also re-sends the settled
     snapshot every 5 seconds at the same revision, so relaunching VAIVOX after DCS recovers
     the live handshake without trusting disk or restarting DCS. An active listener ignores
-    the duplicate revision without invalidating its handles. The listener debounces changed
+    the duplicate revision without invalidating its handles. The heartbeat also carries a
+    **TTL**: no hook datagram for >12.5s (2.5× the 5s interval) invalidates the live map —
+    handles cleared, overlay emptied, "DCS menu link lost" warned once — and a resumed
+    heartbeat re-establishes the handshake without a restart. An oversized menu snapshot
+    (payload > one UDP datagram) makes the hook (v9) send an explicit **overflow marker**
+    instead, so the listener warns "DCS mission menu too large: N bytes / M entries" and
+    fails closed rather than staying silent. The listener debounces changed
     menus, rejects stale revisions and ambiguous duplicate labels, and never restores its
     diagnostic disk mirror for dispatch. `mission_f10.py` clears every unreliable whole-log
     `Set menu F10 item` index before applying that live map, so a missing handshake or label
@@ -148,12 +166,19 @@ but never anything that does I/O (sockets, files, mic, network, UI).
     mutation invalidates the old map immediately, and `UdpVaicomF10ActionSink` resolves the
     label from the settled map again at send time to close the resolve-to-dispatch race.
     F10 dispatch is fire-and-forget (no `match`); telemetry records `resolution` + typed
-    `dispatch`. When no surface resolves, the legacy snapper picks a static
-    `VoiceAttackCommand`. The earlier "F10 via a VoiceAttack `Action …` alias" amendment was
+    `dispatch`. A dynamic VoiceAttack pattern matcher
+    (`infrastructure/voiceattack/dynamic_patterns.py`) decorates the resolver for profile
+    patterns like `[Set;Select] TACAN [channel] [0..9] [0..9]`, but only resolves
+    **structural exact matches** — every utterance token consumed in profile order,
+    contiguous literal coverage, every slot value actually spoken (never defaulted) —
+    anything partial falls through to the domain resolver/snapper; it carries its own eval
+    gate (`tests/eval/test_voiceattack_dynamic_eval.py`, `wrong_match == 0`). When no
+    surface resolves, the legacy snapper picks a static `VoiceAttackCommand`. The earlier "F10 via a VoiceAttack `Action …` alias" amendment was
     a dead end and is removed. Transport confirmed live (`actionsequence:[0]` fired
     FLEX NORTH); live v5 validated the namespace fix and protocol handshake but showed DCS
     bypassed late `clearOtherMenu` / `addOtherCommand` replacements, so v6 scans
-    `data.menuOther` on a throttled GUI callback; v7 adds the restart-safe heartbeat. Live
+    `data.menuOther` on a throttled GUI callback; v7 adds the restart-safe heartbeat; v9 the
+    overflow marker (self-healed onto disk at startup, so it ships automatically). Live
     capture is **validated**: revision 3
     delivered 88 path-aware commands with no ambiguity and VAIVOX persisted the identical
     DCS session (`FLEX NORTH=0`, `MORMON MESA 8=5`). Spoken end-to-end dispatch is also
@@ -179,16 +204,26 @@ but never anything that does I/O (sockets, files, mic, network, UI).
   - **Return channel** (ADR-0006) ✅ both sides: the C# plugin (`plugin/VaivoxVAPlugin/`)
     replies one JSON line `{ text, matched, resolved_command }` on the command socket right
     after `Command.Exists` (before `Command.Execute`); `VoiceAttackCommandSink.send` reads it
-    (short timeout; EOF/timeout/malformed → unknown, so an un-rebuilt plugin keeps parity),
-    and `route_command` records it in `ReconciliationOutcome.match` and — on a match — stamps
-    **live usage** via Tier 1 attribution (`mark_used`/recency). Attribution is a surface-form
-    Tier 1 proxy today (the pipeline still reads vocab from `config`, not the repository);
-    near-miss capture into telemetry (`SnapSummary.near_misses`) already lands on every
-    abstain. The plugin builds from a committed `VaivoxVAPlugin.csproj` (net8.0).
-    *Hardware-gated remainder (not CI-testable):* deploy the rebuilt DLL + re-point
+    and returns a `CommandDelivery` — a **transport failure** (refused/reset/connect timeout)
+    records a non-accepted dispatch (`accepted=False`, "VoiceAttack unreachable"), while an
+    EOF/timeout/malformed **reply** stays unknown-parity so an un-rebuilt plugin keeps
+    today's behavior; the sink bounds connect (2s) and the overall reply read (monotonic
+    deadline, 3× `voiceattack_read_timeout`). `route_command` records the match in
+    `ReconciliationOutcome.match` and — on a match — stamps **live usage** via Tier 1
+    attribution (`mark_used`/recency). Attribution is a surface-form Tier 1 proxy (the
+    pipeline emits no per-edit provenance yet). The pipeline reads vocab **live from
+    `VocabularyRepository`**, so learned entries go live immediately in matching — which is
+    why `vocab_auto_learn` must stay **off** (default, propose-only) until the learning-loop
+    fixes land (no proposal score gate, alias derived at the wrong pipeline stage, no
+    merge-by-term, no un-learn path). Near-miss capture into telemetry
+    (`SnapSummary.near_misses`) already lands on every abstain. The plugin builds from a
+    committed `VaivoxVAPlugin.csproj` (net8.0); its pure return-channel logic is xunit-tested
+    in CI (`plugin/VaivoxVAPlugin.Tests`, golden protocol vectors shared with the Python
+    side). *Hardware-gated remainder (not CI-testable):* deploy the rebuilt DLL + re-point
     `VAIVOX - VA Profile.vap` (ADR-0002) + the DCS smoke; then the follow-ups it unblocks —
     the offline near-miss review report and Tier 2 counterfactual attribution (both want
-    accumulated live match data and the pipeline reading vocab from `VocabularyRepository`).
+    accumulated live match data; Tier 2 additionally needs pipeline-emitted per-edit
+    provenance).
 
 `src/vaivox/` is the single source of truth and the only application code: the legacy
 top-level shims (`whisper_attack.py`, `configuration.py`, `transcription_postprocess.py`,
