@@ -18,6 +18,7 @@ import sys
 
 from vaivox.application.queries import (
     ComputeMetrics,
+    ComputeNearMissReport,
     DescribeStatus,
     DescribeVocabulary,
     DryRunReconcile,
@@ -72,6 +73,7 @@ def build_tools(app_path: str, app_data_dir: str) -> IntrospectionTools:
         ListRecentReconciliations(JsonlTelemetryReader(app_data_dir)),
         ComputeMetrics(JsonlTelemetryReader(app_data_dir)),
         DescribeVocabulary(vocabulary_repository),
+        ComputeNearMissReport(JsonlTelemetryReader(app_data_dir)),
     )
 
 

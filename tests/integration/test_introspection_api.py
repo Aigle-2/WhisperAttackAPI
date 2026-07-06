@@ -17,6 +17,7 @@ import pytest
 from vaivox.application.ports import VocabularyGenerationResult
 from vaivox.application.queries import (
     ComputeMetrics,
+    ComputeNearMissReport,
     DescribeStatus,
     DescribeVocabulary,
     DryRunReconcile,
@@ -145,6 +146,7 @@ def _make_server(
         ListRecentReconciliations(telemetry),
         ComputeMetrics(telemetry),
         DescribeVocabulary(vocabulary),
+        ComputeNearMissReport(telemetry),
         refresh or FakeRefreshVocabulary(),
         reload or FakeReloadVocabulary(),
         simulate or FakeSimulate(),
@@ -329,6 +331,43 @@ def test_reconciliations_rejects_bad_limit():
     try:
         with pytest.raises(urllib.error.HTTPError) as exc_info:
             _get(host, port, "/reconciliations?limit=nope")
+    finally:
+        instance.stop()
+
+    assert exc_info.value.code == 400
+
+
+def test_near_misses_reports_the_review_queue():
+    telemetry = FakeTelemetryReader(
+        [
+            _outcome("texaco request rejon", snap_decision="abstained"),
+            _outcome("texaco request rejon", matched=False, snap_decision="abstained"),
+            _outcome("kobuleti tower", matched=True, resolved="kobuleti tower"),
+        ]
+    )
+    instance, host, port = _running_server(telemetry=telemetry)
+    try:
+        status, payload = _get(host, port, "/near-misses")
+    finally:
+        instance.stop()
+
+    assert status == 200
+    assert payload["scanned"] == 3
+    assert payload["review_worthy"] == 2
+    assert len(payload["entries"]) == 1
+    entry = payload["entries"][0]
+    assert entry["utterance"] == "texaco request rejon"
+    assert entry["occurrences"] == 2
+    assert entry["abstained"] == 2
+    assert entry["not_matched"] == 1
+    assert entry["later_matched"] is False
+
+
+def test_near_misses_rejects_bad_window():
+    instance, host, port = _running_server()
+    try:
+        with pytest.raises(urllib.error.HTTPError) as exc_info:
+            _get(host, port, "/near-misses?window=0")
     finally:
         instance.stop()
 

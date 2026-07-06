@@ -37,10 +37,14 @@ usage stamping against a live mission.
   `VocabularyRepository` but emits no per-edit provenance, so an entry is credited when its
   canonical term survives into the matched command; precise crediting waits on
   pipeline-emitted per-edit provenance. Activated by the DCS smoke below.
-- [ ] **Near-miss capture (ADR-0006 §3).** The snapper already records near-misses into
-  telemetry (`SnapSummary.near_misses`) on every abstain. *Remaining:* the offline
-  review/report that proposes new mappings/aliases from frequent not-founds — needs
-  accumulated live match data (so it follows the DCS smoke below).
+- [x] **Near-miss capture + offline review report (ADR-0006 §3) — done.** The snapper
+  records near-misses into telemetry (`SnapSummary.near_misses`) on every abstain, and the
+  offline review report ships: `domain/telemetry/near_miss_report.py` (pure aggregation —
+  failing utterances, candidate phrases, `later_matched` transient flag), the
+  `ComputeNearMissReport` query, `GET /near-misses` on the introspection API, the
+  `near_misses` MCP tool, and `python tools/near_miss_report.py` for fully-offline review.
+  The queue fills as live match data accumulates; reviewing a row means adding a mapping
+  via the UI (the loop stays propose-only).
 - [ ] **Tier 2 counterfactual attribution (ADR-0004).** Pipeline-replay + phrase-index
   oracle on ambiguous matches. Larger; needs the match signal **and** pipeline-emitted
   per-edit provenance (the pipeline now reads vocab from `VocabularyRepository`, but

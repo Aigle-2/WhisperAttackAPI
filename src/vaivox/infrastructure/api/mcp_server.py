@@ -25,6 +25,7 @@ from typing import TYPE_CHECKING, Any
 from vaivox.application.queries import (
     DEFAULT_RECENT_LIMIT,
     ComputeMetrics,
+    ComputeNearMissReport,
     DescribeStatus,
     DescribeVocabulary,
     DryRunReconcile,
@@ -50,6 +51,7 @@ class IntrospectionTools:
         recent_reconciliations: ListRecentReconciliations,
         compute_metrics: ComputeMetrics,
         describe_vocabulary: DescribeVocabulary,
+        near_miss_report: ComputeNearMissReport | None = None,
     ) -> None:
         """Wire the same query use cases the HTTP introspection adapter uses."""
         self._describe_status = describe_status
@@ -57,6 +59,7 @@ class IntrospectionTools:
         self._recent_reconciliations = recent_reconciliations
         self._compute_metrics = compute_metrics
         self._describe_vocabulary = describe_vocabulary
+        self._near_miss_report = near_miss_report
 
     def status(self) -> dict[str, Any]:
         """Return VAIVOX version, recording flag, STT backend, and redacted config."""
@@ -77,6 +80,12 @@ class IntrospectionTools:
     def vocabulary(self) -> dict[str, Any]:
         """Return loaded vocabulary entries + usage stats, grouped by kind."""
         return asdict(self._describe_vocabulary.execute())
+
+    def near_misses(self, window: int = 1000) -> dict[str, Any]:
+        """Return the aggregated near-miss review report over recent telemetry."""
+        if self._near_miss_report is None:
+            return {"scanned": 0, "review_worthy": 0, "entries": []}
+        return asdict(self._near_miss_report.execute(window))
 
 
 def build_mcp_server(tools: IntrospectionTools, name: str = "vaivox") -> FastMCP:
@@ -119,5 +128,14 @@ def build_mcp_server(tools: IntrospectionTools, name: str = "vaivox") -> FastMCP
         tools.vocabulary,
         name="vocabulary",
         description="Loaded vocabulary entries + usage stats (hits / last_used), by kind.",
+    )
+    server.add_tool(
+        tools.near_misses,
+        name="near_misses",
+        description=(
+            "Aggregated near-miss review report: utterances that keep abstaining or "
+            "coming back not-matched, with the candidate phrases the snapper almost "
+            "chose. Args: window (recent events to scan, default 1000)."
+        ),
     )
     return server

@@ -57,6 +57,7 @@ actions (§4).
 | `GET` | `/status` | version, recording flag, STT backend, **redacted** effective config |
 | `GET` | `/metrics` | live match / wrong-match / not-found / unknown / abstain counts + rates |
 | `GET` | `/reconciliations?limit=N` | the last `N` recorded events, oldest first (default 20, max 500) |
+| `GET` | `/near-misses?window=N` | aggregated near-miss review queue over the last `N` events (default 1000, max 5000) |
 | `GET` | `/vocabulary` | loaded vocabulary entries + usage stats, grouped by kind |
 | `POST` | `/reconcile/dry-run` | run `{"text": "..."}` through the full pipeline (read-only) |
 | `POST` | `/reconcile/simulate` | **gated** — reconcile + actually dispatch `{"text": "..."}` (§4) |
@@ -93,6 +94,23 @@ curl -s "http://127.0.0.1:8765/reconciliations?limit=5"
 ```
 
 `limit` is clamped to `[1, 500]`; a non-integer or non-positive `limit` is `400`.
+
+### `GET /near-misses?window=N`
+
+The offline review queue of the propose-only learning loop (ADR-0006 §3): utterances
+that keep abstaining or coming back not-matched from VoiceAttack, grouped, with the
+candidate phrases the snapper almost chose and a `later_matched` flag for transient
+mis-hearings:
+
+```bash
+curl -s "http://127.0.0.1:8765/near-misses?window=1000"
+# {"scanned": 412, "review_worthy": 9, "entries": [ {utterance, occurrences,
+#   abstained, not_matched, later_matched, best_candidate, best_score,
+#   candidates: [{phrase, count, best_score}], last_raw_text}, ... ]}
+```
+
+Also available offline (no running app) as `python tools/near_miss_report.py`, and as
+the `near_misses` MCP tool.
 
 ### `GET /vocabulary`
 

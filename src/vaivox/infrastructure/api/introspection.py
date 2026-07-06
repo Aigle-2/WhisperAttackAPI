@@ -12,6 +12,7 @@ Endpoints:
     GET  /status              -> the :class:`~vaivox.application.queries.StatusReport`
     GET  /metrics             -> the :class:`~vaivox.application.queries.LiveMetrics`
     GET  /reconciliations     -> recent events (``?limit=N``, default 20)
+    GET  /near-misses         -> the near-miss review report (``?window=N``, default 1000)
     GET  /vocabulary          -> the :class:`~vaivox.application.queries.VocabularyReport`
     POST /reconcile/dry-run   -> ``{"text": "..."}`` -> staged reconciliation result
     POST /reconcile/simulate  -> ``{"text": "..."}`` -> reconcile + **dispatch** (gated)
@@ -33,6 +34,7 @@ from urllib.parse import parse_qs, urlsplit
 
 from vaivox.application.queries import (
     ComputeMetrics,
+    ComputeNearMissReport,
     DescribeStatus,
     DescribeVocabulary,
     DryRunReconcile,
@@ -49,6 +51,8 @@ DEFAULT_MAX_POST_BYTES = 16 * 1024
 
 DEFAULT_RECONCILIATIONS_LIMIT = 20
 MAX_RECONCILIATIONS_LIMIT = 500
+DEFAULT_NEAR_MISS_WINDOW = 1000
+MAX_NEAR_MISS_WINDOW = 5000
 _LOCALHOST_NAMES = {"localhost"}
 
 #: POST paths for the gated mutating actions (ADR-0010), 403 unless actions are enabled.
@@ -81,6 +85,7 @@ class _IntrospectionHTTPServer(ThreadingHTTPServer):
         recent_reconciliations: ListRecentReconciliations,
         compute_metrics: ComputeMetrics,
         describe_vocabulary: DescribeVocabulary,
+        near_miss_report: ComputeNearMissReport,
         refresh_vocabulary: RefreshVocabulary,
         reload_vocabulary: ReloadVocabulary,
         simulate: SimulateUtterance,
@@ -94,6 +99,7 @@ class _IntrospectionHTTPServer(ThreadingHTTPServer):
         self.recent_reconciliations = recent_reconciliations
         self.compute_metrics = compute_metrics
         self.describe_vocabulary = describe_vocabulary
+        self.near_miss_report = near_miss_report
         self.refresh_vocabulary = refresh_vocabulary
         self.reload_vocabulary = reload_vocabulary
         self.simulate = simulate
@@ -165,6 +171,9 @@ class _IntrospectionRequestHandler(BaseHTTPRequestHandler):
         if path == "/reconciliations":
             self._handle_reconciliations(parts.query)
             return
+        if path == "/near-misses":
+            self._handle_near_misses(parts.query)
+            return
         self._send_json(HTTPStatus.NOT_FOUND, {"error": "not found"})
 
     def _handle_reconciliations(self, query: str) -> None:
@@ -174,6 +183,21 @@ class _IntrospectionRequestHandler(BaseHTTPRequestHandler):
             self._send_json(HTTPStatus.BAD_REQUEST, {"error": "invalid 'limit' parameter"})
             return
         self._send_json(HTTPStatus.OK, asdict(self._api.recent_reconciliations.execute(limit)))
+
+    def _handle_near_misses(self, query: str) -> None:
+        """Serve the near-miss review report with an optional ``?window=N`` scan size."""
+        values = parse_qs(query).get("window")
+        window = DEFAULT_NEAR_MISS_WINDOW
+        if values:
+            try:
+                window = int(values[0])
+            except ValueError:
+                window = 0
+            if window < 1:
+                self._send_json(HTTPStatus.BAD_REQUEST, {"error": "invalid 'window' parameter"})
+                return
+            window = min(window, MAX_NEAR_MISS_WINDOW)
+        self._send_json(HTTPStatus.OK, asdict(self._api.near_miss_report.execute(window)))
 
     @staticmethod
     def _parse_limit(query: str) -> int | None:
@@ -278,6 +302,7 @@ class IntrospectionServer:
         recent_reconciliations: ListRecentReconciliations,
         compute_metrics: ComputeMetrics,
         describe_vocabulary: DescribeVocabulary,
+        near_miss_report: ComputeNearMissReport,
         refresh_vocabulary: RefreshVocabulary,
         reload_vocabulary: ReloadVocabulary,
         simulate: SimulateUtterance,
@@ -295,6 +320,7 @@ class IntrospectionServer:
             recent_reconciliations: The recent-events query use case.
             compute_metrics: The live-metrics query use case.
             describe_vocabulary: The vocabulary query use case.
+            near_miss_report: The near-miss review report query use case (ADR-0006 §3).
             refresh_vocabulary: The generate-vocabulary action use case (gated).
             reload_vocabulary: The reload-vocabulary-from-disk action use case (gated).
             simulate: The simulate-utterance action use case (gated; dispatches for real).
@@ -310,6 +336,7 @@ class IntrospectionServer:
         self._recent_reconciliations = recent_reconciliations
         self._compute_metrics = compute_metrics
         self._describe_vocabulary = describe_vocabulary
+        self._near_miss_report = near_miss_report
         self._refresh_vocabulary = refresh_vocabulary
         self._reload_vocabulary = reload_vocabulary
         self._simulate = simulate
@@ -340,6 +367,7 @@ class IntrospectionServer:
             self._recent_reconciliations,
             self._compute_metrics,
             self._describe_vocabulary,
+            self._near_miss_report,
             self._refresh_vocabulary,
             self._reload_vocabulary,
             self._simulate,

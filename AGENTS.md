@@ -241,10 +241,14 @@ but never anything that does I/O (sockets, files, mic, network, UI).
     committed `VaivoxVAPlugin.csproj` (net8.0); its pure return-channel logic is xunit-tested
     in CI (`plugin/VaivoxVAPlugin.Tests`, golden protocol vectors shared with the Python
     side). The DLL deploy, the `.vap` re-point (ADR-0002), and the **DCS in-game smoke
-    are operator-validated** (2026-07-06, diverse command cases). *Remaining follow-ups:*
-    the offline near-miss review report and Tier 2 counterfactual attribution (both want
-    accumulated live match data; Tier 2 additionally needs pipeline-emitted per-edit
-    provenance). VAICOM-Community's license is confirmed **MIT** (`THIRD_PARTY_NOTICES.md`);
+    are operator-validated** (2026-07-06, diverse command cases). The **offline near-miss
+    review report** ships: pure aggregation in `domain/telemetry/near_miss_report.py`
+    (utterances that keep abstaining / coming back not-matched, candidate phrases, a
+    `later_matched` transient flag), the `ComputeNearMissReport` query, `GET /near-misses`
+    on the introspection API, a `near_misses` MCP tool, and the offline CLI
+    `tools/near_miss_report.py`. *Remaining follow-up:* Tier 2 counterfactual attribution
+    (wants accumulated live match data plus pipeline-emitted per-edit provenance).
+    VAICOM-Community's license is confirmed **MIT** (`THIRD_PARTY_NOTICES.md`);
     the ADR-0005 no-redistribution posture stays deliberate.
 
 `src/vaivox/` is the single source of truth and the only application code: the legacy
@@ -314,7 +318,8 @@ per-user `settings.cfg` with `api_enabled = true` (optional `api_host` / `api_po
 
 Read endpoints: `GET /healthz`, `GET /status`, `GET /metrics` (match/wrong-match/not-found/
 unknown/abstain counts + rates over recorded telemetry), `GET /reconciliations?limit=N`
-(recent provenance), `GET /vocabulary` (entries + usage by kind), and the killer
+(recent provenance), `GET /near-misses?window=N` (the aggregated near-miss review queue),
+`GET /vocabulary` (entries + usage by kind), and the killer
 `POST /reconcile/dry-run {"text": "..."}` (full pipeline, no mic/VoiceAttack). **Gated
 mutating actions** (403 unless `api_actions_enabled`): `POST /vocabulary/generate`
 (regenerate from VAICOM + hot-apply), `POST /vocabulary/reload` (re-read the index from

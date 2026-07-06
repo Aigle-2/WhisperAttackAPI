@@ -25,6 +25,7 @@ from vaivox.application.ports import (
 )
 from vaivox.application.queries import (
     ComputeMetrics,
+    ComputeNearMissReport,
     DescribeStatus,
     DescribeVocabulary,
     DryRunReconcile,
@@ -387,6 +388,7 @@ def build(
             ListRecentReconciliations(telemetry_reader),
             ComputeMetrics(telemetry_reader),
             DescribeVocabulary(vocabulary_repository),
+            ComputeNearMissReport(telemetry_reader),
             refresh_vocabulary,
             ReloadVocabulary(apply_phrase_index, reporter),
             SimulateUtterance(

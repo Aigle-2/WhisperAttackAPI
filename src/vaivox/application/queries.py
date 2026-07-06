@@ -26,6 +26,7 @@ from vaivox.domain.telemetry.model import (
     MatchOutcome,
     ReconciliationOutcome,
 )
+from vaivox.domain.telemetry.near_miss_report import NearMissReport, build_near_miss_report
 from vaivox.domain.vocabulary.keyterms import PHONETIC_ALPHABET
 from vaivox.domain.vocabulary.model import VocabularyKind
 
@@ -308,6 +309,36 @@ def _is_expected_match(event: ReconciliationOutcome, outcome: MatchOutcome) -> b
 def _normalize(text: str) -> str:
     """Casefold and collapse whitespace for a forgiving command comparison."""
     return " ".join(text.split()).casefold()
+
+
+class ComputeNearMissReport:
+    """Aggregate recorded outcomes into the offline near-miss review report (ADR-0006 §3).
+
+    The read surface of the propose-only learning loop: which utterances keep abstaining
+    or coming back not-matched, what the snapper almost chose, and whether the same
+    utterance eventually matched anyway. Pure aggregation lives in
+    :mod:`vaivox.domain.telemetry.near_miss_report`; this use case only supplies the
+    telemetry window.
+    """
+
+    def __init__(self, telemetry: TelemetryReader) -> None:
+        """Wire the telemetry reader port.
+
+        Args:
+            telemetry: The telemetry reader port (the JSONL reader in production).
+        """
+        self._telemetry = telemetry
+
+    def execute(self, window: int = _METRICS_WINDOW) -> NearMissReport:
+        """Aggregate the most recent ``window`` outcomes into a review report.
+
+        Args:
+            window: How many recent events to scan.
+
+        Returns:
+            The aggregated :class:`~vaivox.domain.telemetry.near_miss_report.NearMissReport`.
+        """
+        return build_near_miss_report(self._telemetry.recent(window))
 
 
 @dataclass(frozen=True)
