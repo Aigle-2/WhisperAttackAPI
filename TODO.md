@@ -2,7 +2,7 @@
 
 A living punch-list of what's left after Phases 0–5 (core). The phased narrative lives in
 [`docs/MIGRATION_PLAN.md`](docs/MIGRATION_PLAN.md); decisions are in [`docs/adr/`](docs/adr/).
-At last update the tree is green: **535 tests**, ruff / format / mypy / import-linter all
+At last update the tree is green: **616 tests**, ruff / format / mypy / import-linter all
 pass via `uv run` (see [AGENTS.md](AGENTS.md)).
 
 **Done so far (Phase 5):** A governance core (ADR-0004), C telemetry persistence
@@ -57,11 +57,12 @@ usage stamping against a live mission.
   recording, transcribes `Radio Check`, and logs `Sent text to VoiceAttack: Radio Check`.
   Note: because `.vap` exports are binary/encrypted, fresh imports still need this GUI
   validation step.
-- [ ] **DCS end-to-end smoke (ADR-0006/0002).** With VoiceAttack + VAICOM + DCS: PTT a known
-  command → fires in-game + `matched=true` + a usage hit in `%LOCALAPPDATA%\VAIVOX\
-  <kind>.usage.json` + `GET /metrics` shows a real `match`; PTT an unknown command →
-  `matched=false` + near-miss recorded + no stamp. Recipe in
-  `plugin/VaivoxVAPlugin/README.md`.
+- [x] **DCS end-to-end smoke (ADR-0006/0002) — operator-validated (2026-07-06).** The full
+  chain (PTT → STT → reconciliation → dispatch → in-game effect) was exercised live by the
+  operator on the dev rig against DCS across diverse command cases and worked. The scripted
+  recipe in `plugin/VaivoxVAPlugin/README.md` (explicit `matched=true`/`matched=false`
+  telemetry + usage-stamp assertions) remains useful as a regression ritual after plugin
+  redeploys.
 - [ ] **Generator end-to-end (ADR-0005).** Run `python tools/generate_vaicom_keyterms.py`
   against a real VAICOM install; verify the emitted `%LOCALAPPDATA%\VAIVOX\vaicom_keyterms.txt`
   + `phrase_index.txt` shape (the phrase index must line up with VoiceAttack's actual
@@ -142,8 +143,16 @@ usage stamping against a live mission.
 
 ## 3. Docs / process / publication
 
-- [ ] **Confirm VAICOM-Community's license (ADR-0005 action item 5)** to validate the
-  generator-only posture and the generic seed's provenance.
+- [x] **Confirm VAICOM-Community's license (ADR-0005 action item 5) — done (2026-07-06).**
+  [Penecruz/VAICOM-Community](https://github.com/Penecruz/VAICOM-Community) is **MIT**
+  (`LICENCE.md`, Copyright (c) 2023 Penecruz; single blanket license, no per-component
+  terms). Provenance wrinkle: the original `Hollywood315/VAICOMPRO-GPL` repo carries **no
+  license file** (GPL by repo name only), so the community MIT rests on the author's
+  evident open-sourcing intent — which is why the ADR-0005 no-redistribution posture stays
+  the right call even though MIT would nominally permit more. VAIVOX ships no VAICOM code
+  or data (verified via `git ls-files`), so no license obligation attaches; a courtesy
+  third-party notice was added (`THIRD_PARTY_NOTICES.md`). Engineering-level assessment,
+  not legal advice.
 - [ ] **At publication (ADR-0003):** check GitHub repo/org + Discord name availability; the
   repo rename is deferred until a clean public repo is created.
 - [ ] **Add the README courtesy note's links** are live / correct at publication time.
@@ -151,6 +160,6 @@ usage stamping against a live mission.
 ---
 
 _Update this file as items land (and prefer adding a new ADR over editing decisions). The
-C# return channel has now shipped and the VoiceAttack bridge is live on the dev rig;
-section 1's remaining work is the DCS/VAICOM in-game smoke, then the follow-ups it
-unblocks (the near-miss review report, Tier 2 attribution)._
+C# return channel has shipped and the DCS/VAICOM in-game smoke is operator-validated;
+section 1's remaining work is the follow-ups that want accumulated live match data (the
+near-miss review report, Tier 2 attribution) plus the generator phrase-alignment check._

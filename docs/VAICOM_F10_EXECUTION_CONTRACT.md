@@ -6,6 +6,10 @@ VAICOM's voice recognition. Reverse-engineered from
 live** (2026-06-20) against the operator's install. This is the reference behind
 [ADR-0012](adr/0012-command-surfaces-and-typed-dispatch.md).
 
+> The short source excerpts quoted below are © the VAICOM authors, reproduced under the
+> MIT License (VAICOM-Community `LICENCE.md`) for interoperability documentation, with
+> source citations. See [`THIRD_PARTY_NOTICES.md`](../THIRD_PARTY_NOTICES.md).
+
 ## TL;DR
 
 To fire an F10 item, send one UDP datagram to DCS and it runs `doAction`:

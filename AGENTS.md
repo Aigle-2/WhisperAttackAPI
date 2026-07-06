@@ -231,11 +231,12 @@ but never anything that does I/O (sockets, files, mic, network, UI).
     (`SnapSummary.near_misses`) already lands on every abstain. The plugin builds from a
     committed `VaivoxVAPlugin.csproj` (net8.0); its pure return-channel logic is xunit-tested
     in CI (`plugin/VaivoxVAPlugin.Tests`, golden protocol vectors shared with the Python
-    side). *Hardware-gated remainder (not CI-testable):* deploy the rebuilt DLL + re-point
-    `VAIVOX - VA Profile.vap` (ADR-0002) + the DCS smoke; then the follow-ups it unblocks —
+    side). The DLL deploy, the `.vap` re-point (ADR-0002), and the **DCS in-game smoke
+    are operator-validated** (2026-07-06, diverse command cases). *Remaining follow-ups:*
     the offline near-miss review report and Tier 2 counterfactual attribution (both want
     accumulated live match data; Tier 2 additionally needs pipeline-emitted per-edit
-    provenance).
+    provenance). VAICOM-Community's license is confirmed **MIT** (`THIRD_PARTY_NOTICES.md`);
+    the ADR-0005 no-redistribution posture stays deliberate.
 
 `src/vaivox/` is the single source of truth and the only application code: the legacy
 top-level shims (`whisper_attack.py`, `configuration.py`, `transcription_postprocess.py`,

@@ -25,13 +25,15 @@ fonctionnel plus large que le durcissement d'audit traite dans ce passage.
   - Critere d'acceptation: dans une release PyInstaller, le refresh vocabulaire ne renvoie
     plus `generator unavailable` quand une installation VAICOM valide existe.
 
-- [ ] Faire le smoke end-to-end VoiceAttack + VAICOM + DCS.
+- [x] Faire le smoke end-to-end VoiceAttack + VAICOM + DCS.
   - Progression: le bridge VoiceAttack sans DCS est valide sur le poste dev:
     plugin VAIVOX initialise, listener `65433`, serveur VAIVOX `65432`, TX5 press/release
     declenchent start/stop, transcription `Radio Check`, puis envoi vers VoiceAttack.
-  - Tester une commande connue: declenchement in-game, `matched=true`, telemetry, usage hit.
-  - Tester une commande inconnue: `matched=false`, near-miss en telemetry, pas de stamp usage.
-  - Critere d'acceptation: recette documentee avec captures/logs ou notes de resultat.
+  - Valide operateur (2026-07-06): la chaine complete PTT → STT → reconciliation →
+    dispatch → effet in-game testee en local sur DCS sur des cas de commandes divers.
+  - La recette scriptee de `plugin/VaivoxVAPlugin/README.md` (assertions explicites
+    `matched=true`/`matched=false`, near-miss, stamp usage) reste le rituel de
+    non-regression apres chaque redeploiement du plugin.
 
 - [x] Re-pointer et valider le profil VoiceAttack.
   - Importer `VAIVOX - VA Profile.vap`.
@@ -142,10 +144,11 @@ fonctionnel plus large que le durcissement d'audit traite dans ce passage.
   - Comparer les phrases generees aux commandes VoiceAttack reelles.
   - Critere d'acceptation: le snapper ameliore les matchs sans casser `wrong_match == 0`.
 
-- [ ] Brancher la pipeline sur `VocabularyRepository`.
-  - Remplacer progressivement les lectures directes `config.get_word_mappings()` /
-    `get_fuzzy_words()` par une source structuree.
-  - Critere d'acceptation: la gouvernance JSONL devient la source de verite runtime.
+- [x] Brancher la pipeline sur `VocabularyRepository`.
+  - Fait: la pipeline lit word-mappings/fuzzy **live** depuis le repository
+    (`RepositoryReconciliationVocabulary`, projection a la lecture) — voir AGENTS.md
+    (reload model, ADR-0009) et TODO.md §2. La gouvernance JSONL est la source de
+    verite runtime; les ecritures sont visibles a l'utterance suivante.
 
 - [ ] Activer la maintenance LRU vocabulary.
   - Appeler `VocabularyGovernor.govern()` dans une passe de maintenance.
@@ -186,8 +189,15 @@ fonctionnel plus large que le durcissement d'audit traite dans ce passage.
     zip/signature/checksum.
   - Critere d'acceptation: une release est reproductible par une autre personne.
 
-- [ ] Confirmer la licence/provenance VAICOM.
-  - Valider le choix "generate locally, do not redistribute derived data".
+- [x] Confirmer la licence/provenance VAICOM.
+  - Fait (2026-07-06): [Penecruz/VAICOM-Community](https://github.com/Penecruz/VAICOM-Community)
+    est sous **MIT** (`LICENCE.md`, Copyright (c) 2023 Penecruz), licence unique sans
+    termes par composant. Le repo original `Hollywood315/VAICOMPRO-GPL` ne contient
+    **aucun** fichier de licence (GPL par nom de repo uniquement) — cette zone grise de
+    provenance justifie de conserver la posture "generate locally, do not redistribute"
+    meme si MIT permettrait nominalement plus. VAIVOX n'embarque ni code ni donnees
+    VAICOM (`git ls-files` verifie); notice de courtoisie ajoutee
+    (`THIRD_PARTY_NOTICES.md`). Evaluation de niveau ingenierie, pas un avis juridique.
   - Critere d'acceptation: la posture ADR-0005 est juridiquement/documentairement solide.
 
 ## Definition of Done globale
@@ -201,5 +211,5 @@ fonctionnel plus large que le durcissement d'audit traite dans ce passage.
 - [x] `build_exe.ps1 -Profile api -Clean`
 - [x] Audit dependances Python + NuGet sans vulnerabilites connues.
 - [x] Smoke VoiceAttack bridge sans DCS documente.
-- [ ] Smoke VoiceAttack + VAICOM + DCS documente.
+- [x] Smoke VoiceAttack + VAICOM + DCS (valide operateur, 2026-07-06 — cas divers).
 - [ ] Zip release complet verifie sur une machine propre.
