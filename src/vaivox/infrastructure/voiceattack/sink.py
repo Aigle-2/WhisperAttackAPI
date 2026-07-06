@@ -162,7 +162,17 @@ class VoiceAttackCommandSink:
             self._reporter.report(f"Error calling VoiceAttack: {error}", StatusLevel.ERROR)
             return CommandDelivery(delivered=False)
         _LOGGER.info("Sent text to VoiceAttack: %s", command)
-        outcome = protocol.parse_match_outcome(reply)
+        outcome: MatchOutcome | None
+        try:
+            outcome = protocol.parse_match_outcome(reply)
+        except Exception as error:
+            # Defense in depth: ``parse_match_outcome`` is documented never to raise, but
+            # a parse-layer fault of any kind (e.g. a hostile reply that slips past its
+            # guards) must degrade to *unknown* parity (``match=None``) — it must never
+            # crash the PTT route, and it must not be misclassified as a transport
+            # failure: the command DID reach VoiceAttack, only the reply is unreadable.
+            _LOGGER.warning("Could not parse VoiceAttack reply: %s; outcome unknown.", error)
+            outcome = None
         self._report_outcome(command, outcome)
         return CommandDelivery(delivered=True, match=outcome)
 

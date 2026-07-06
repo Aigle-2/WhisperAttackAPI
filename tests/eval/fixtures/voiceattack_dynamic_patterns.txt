@@ -14,3 +14,8 @@ Select Waypoint [Alpha;Bravo;Charlie;Delta;Echo;Foxtrot;Golf;Hotel;India;Juliet;
 # pick the first by index order.
 Deploy Flaps [Full;Half]
 Deploy flaps [FULL;HALF]
+# Deliberate overlap with the live F10 label "CHAFF PROGRAM 3" (see
+# voiceattack_dynamic_f10_labels.txt): "chaff program 3" is a complete structural
+# instantiation of this pattern AND an exact live F10 surface -> ADR-0012 kind
+# priority makes the mission action win (the matcher must not preempt it).
+Chaff Program [1..5]

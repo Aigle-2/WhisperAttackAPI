@@ -76,3 +76,10 @@ def test_build_reply_round_trips_through_parse() -> None:
 def test_parse_returns_none_on_invalid_utf8() -> None:
     """Non-UTF-8 bytes are treated as unknown, never raised."""
     assert parse_match_outcome(b"\xff\xfe\x00") is None
+
+
+def test_parse_returns_none_on_pathologically_nested_json() -> None:
+    """A hostile deep-nested reply raises RecursionError inside json.loads, not
+    JSONDecodeError — it must still degrade to unknown, never propagate (E1-bis)."""
+    assert parse_match_outcome(b"[" * 20000) is None
+    assert parse_match_outcome(b"[" * 20000 + b"\n") is None

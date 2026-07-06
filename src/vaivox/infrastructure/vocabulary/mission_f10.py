@@ -10,11 +10,16 @@ The overlay is scoped to the **current menu snapshot**: when mission markers exi
 marker. VAICOM logs ``Adding new`` / ``Updating existing`` lines on every scan, so those
 lines are authoritative for live labels even when the older ``Set menu F10 item`` line is
 not repeated. Numeric ids from ``Set`` lines remain diagnostic metadata only.
+
+VAICOM never truncates its log, so each poll reads only a bounded tail window of the file
+(:data:`TAIL_WINDOW_BYTES`); the historical whole-log fallbacks therefore operate on that
+window, which comfortably covers the recent mission scans they exist to recover.
 """
 
 from __future__ import annotations
 
 import logging
+import os
 import re
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, replace
@@ -27,6 +32,19 @@ from vaivox.infrastructure.vocabulary import vaicom_generator_core as generator
 _LOGGER = logging.getLogger(__name__)
 
 DEFAULT_MAX_MISSION_F10_PHRASES = 500
+
+TAIL_WINDOW_BYTES = 8 * 1024 * 1024
+"""Bounded tail window (bytes) read from ``VAICOMPRO.log`` on every poll.
+
+VAICOM appends to its log forever — over months of play it grows unboundedly — and the
+mission poll runs on a cycle, so re-reading and re-parsing the whole file each time is
+unbounded work. Only the *recent* mission scans matter: current-mission scoping keys on
+the **last** ``Mission title:`` marker and the ``Set menu F10 item`` metadata lookup only
+needs the latest occurrence per identifier. 8 MiB is generous — hundreds of mission scans
+— while keeping each poll constant-cost. Logs smaller than the window are read whole, so
+behavior there is unchanged; on larger logs the window is aligned forward to the next
+line boundary so a marker line is never parsed half-cut.
+"""
 
 _MISSION_MARKER_RE = re.compile(
     r"Mission title:\s*(?P<title>.*?),\s*Menu name:\s*(?P<menu>.*)",
@@ -129,7 +147,7 @@ class VaicomF10MissionVocabulary:
             )
 
         try:
-            text = path.read_text(encoding="utf-8", errors="ignore")
+            text = _read_log_tail(path)
         except OSError as error:
             _LOGGER.warning("Failed to read VAICOM F10 log '%s': %s", path, error)
             return self._snapshot(
@@ -278,8 +296,9 @@ def parse_f10_items(
     The current-mission block is scanned for the live command **labels** (its
     ``Adding new`` / ``Updating existing`` lines), but those lines omit the executable
     ``ActionIndex`` (ADR-0012). The index is therefore sourced separately, from the latest
-    ``Set menu F10 item`` line per identifier across the whole log (see
-    :func:`_action_metadata_map`), and merged onto the scoped items.
+    ``Set menu F10 item`` line per identifier across the whole supplied text (the tail
+    window when read via the adapter; see :func:`_action_metadata_map`), and merged onto
+    the scoped items.
     """
     scoped_text, _latest_title, _has_marker = _current_mission_text(text)
     metadata = _action_metadata_map(text)
@@ -294,7 +313,7 @@ def _action_metadata_map(text: str) -> dict[str, tuple[int | None, int | None]]:
     *registers* a command; later mission scans emit marker-free ``Adding/Updating`` lines
     that omit the index. So the executable ``ActionIndex`` lives in older log lines, not the
     current mission block. We take the most recent occurrence per identifier across the
-    whole log.
+    whole supplied text (the bounded tail window when read via the adapter).
 
     Limitation (ADR-0012): ``ActionIndex`` is assigned by DCS per mission load, so the most
     recent value is correct while a mission's menu build order is stable but can be stale
@@ -406,17 +425,61 @@ def _build_diagnostics(path: Path, text: str, phrases: list[str]) -> MissionVoca
     )
 
 
-def _current_mission_text(text: str) -> tuple[str, str | None, bool]:
-    """Return the final mission scan block, or the whole legacy log without markers."""
-    marker_start = max(text.rfind("Mission title:"), text.rfind("mission title:"))
-    if marker_start < 0:
-        return text, None, False
+def _read_log_tail(path: Path, window_bytes: int | None = None) -> str:
+    """Read at most the trailing ``window_bytes`` of the log, aligned to a line start.
 
-    marker = _MISSION_MARKER_RE.match(text, marker_start)
-    if marker is None:
-        return text, None, False
-    latest_title = marker.group("title").strip()
-    return text[marker_start:], latest_title, True
+    Logs no larger than the window are read whole (identical to a full read). On larger
+    logs the read starts ``window_bytes`` before the end and skips forward past the first
+    newline so the window never begins mid-line; if the window holds no newline at all,
+    the raw window is kept as-is.
+
+    Args:
+        path: The ``VAICOMPRO.log`` path to read.
+        window_bytes: Tail window override for tests; defaults to
+            :data:`TAIL_WINDOW_BYTES` (resolved at call time so tests may patch it).
+
+    Returns:
+        The decoded tail window (UTF-8, undecodable bytes ignored).
+
+    Raises:
+        OSError: If the file cannot be opened or read.
+    """
+    limit = TAIL_WINDOW_BYTES if window_bytes is None else window_bytes
+    with path.open("rb") as handle:
+        size = handle.seek(0, os.SEEK_END)
+        if size <= limit:
+            handle.seek(0)
+            data = handle.read()
+        else:
+            handle.seek(size - limit)
+            data = handle.read()
+            newline = data.find(b"\n")
+            if newline >= 0:
+                data = data[newline + 1 :]
+    return data.decode("utf-8", errors="ignore")
+
+
+def _current_mission_text(text: str) -> tuple[str, str | None, bool]:
+    """Return the final mission scan block, or the whole legacy log without markers.
+
+    The literal string ``Mission title:`` can also appear inside logged free text (chat,
+    briefings) without the ``, Menu name:`` remainder. Such spurious occurrences are
+    skipped by walking backwards to the previous occurrence until a well-formed marker
+    matches; only when **no** well-formed marker exists does the whole window apply.
+    """
+    end = len(text)
+    while True:
+        marker_start = max(
+            text.rfind("Mission title:", 0, end),
+            text.rfind("mission title:", 0, end),
+        )
+        if marker_start < 0:
+            return text, None, False
+        marker = _MISSION_MARKER_RE.match(text, marker_start)
+        if marker is not None:
+            latest_title = marker.group("title").strip()
+            return text[marker_start:], latest_title, True
+        end = marker_start
 
 
 def _dedupe_items(items: list[_F10Item], max_phrases: int) -> list[_F10Item]:
@@ -541,6 +604,7 @@ def _to_int(value: str) -> int | None:
 
 __all__ = [
     "DEFAULT_MAX_MISSION_F10_PHRASES",
+    "TAIL_WINDOW_BYTES",
     "VaicomF10MissionVocabulary",
     "parse_f10_items",
     "parse_f10_phrases",

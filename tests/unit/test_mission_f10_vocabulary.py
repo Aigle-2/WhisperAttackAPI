@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import vaivox.infrastructure.vocabulary.mission_f10 as mission_f10
 from vaivox.domain.commands.model import (
     CommandResolutionDecision,
     MissionMenuEntry,
@@ -109,6 +110,58 @@ def test_parse_f10_phrases_uses_only_the_final_scan_block() -> None:
     )
 
     assert parse_f10_phrases(text) == ["FENCE OUT"]
+
+
+def test_spurious_mission_title_string_does_not_break_current_scoping() -> None:
+    # "Mission title:" can also appear inside logged free text (chat / briefing echo)
+    # without the ", Menu name:" remainder; scoping must skip back to the real marker
+    # instead of falling open to the whole log.
+    text = "\n".join(
+        [
+            "Mission title: Old Mission, Menu name: Other",
+            "Set menu F10 item: Action OLD COMMAND, ActionIndex: 1, Command ID: 20002",
+            "Mission title: Current Mission, Menu name: Other",
+            "Set menu F10 item: Action CHECK IN, ActionIndex: 1, Command ID: 20003",
+            "Briefing echo: Mission title: not a real marker",
+        ]
+    )
+
+    assert parse_f10_phrases(text) == ["CHECK IN"]
+
+
+def test_whole_log_fallback_applies_only_when_no_wellformed_marker_exists() -> None:
+    text = "\n".join(
+        [
+            "Briefing echo: Mission title: not a real marker",
+            "Set menu F10 item: Action CHECK IN, ActionIndex: 1, Command ID: 20003",
+        ]
+    )
+
+    assert parse_f10_phrases(text) == ["CHECK IN"]
+
+
+def test_adapter_parses_the_tail_window_of_an_oversized_log(tmp_path, monkeypatch) -> None:
+    monkeypatch.setattr(mission_f10, "TAIL_WINDOW_BYTES", 2048)
+    log = tmp_path / "VAICOMPRO.log"
+    noise = "Historical VAICOM scan noise line with no F10 relevance whatsoever.\n"
+    log.write_text(
+        "Mission title: Ancient Mission, Menu name: Other\n"
+        "Set menu F10 item: Action ANCIENT COMMAND, ActionIndex: 1, Command ID: 20001\n"
+        + noise
+        * 100  # pushes the log far past the 2 KiB test window
+        + "Mission title: Current Mission, Menu name: Other\n"
+        "Set menu F10 item: Action CHECK IN, ActionIndex: 1, Command ID: 20003\n",
+        encoding="utf-8",
+    )
+
+    snapshot = VaicomF10MissionVocabulary(str(log)).load()
+
+    assert [surface.label for surface in snapshot.surfaces] == ["CHECK IN"]
+    diagnostics = snapshot.diagnostics
+    assert diagnostics is not None
+    assert diagnostics.latest_mission == "Current Mission"
+    assert diagnostics.file_bytes == log.stat().st_size  # reports the full file size
+    assert diagnostics.file_bytes > 2048  # ... which exceeds the window actually read
 
 
 def test_current_update_lines_restore_existing_real_operator_commands() -> None:

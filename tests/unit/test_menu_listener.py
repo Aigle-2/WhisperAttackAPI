@@ -324,6 +324,53 @@ def test_duplicate_revision_heartbeat_refreshes_the_staleness_clock() -> None:
     assert listener.get_menu() == {"DREAM 7": 3}
 
 
+def test_colliding_session_id_with_a_lower_revision_does_not_refresh_liveness() -> None:
+    # Bug E3: the hook's session id derives from a Lua table address, which can collide
+    # across a DCS restart. The new process restarts revision at 1, so its datagrams are
+    # rejected by the revision floor — stamping liveness for them would keep the PREVIOUS
+    # process's ActionIndex map dispatchable forever. The TTL must still expire.
+    errors: list[str] = []
+    listener = MissionMenuListener(port=0, debounce_seconds=0, on_error=errors.append)
+    listener._handle_datagram(_datagram([_entry("OLD MISSION", 0)], revision=7))
+    assert listener.get_menu() == {"OLD MISSION": 0}
+    listener._last_datagram_monotonic = 0.0
+
+    # The colliding new DCS process broadcasts its first snapshot at revision 1.
+    listener._handle_datagram(_datagram([_entry("NEW MISSION", 3)], revision=1))
+
+    assert listener._last_datagram_monotonic == 0.0  # rejected: no liveness stamp
+    assert listener.get_menu() == {"OLD MISSION": 0}  # floor semantics unchanged
+
+    listener._check_staleness(now=MENU_STALE_AFTER_SECONDS + 1.0)
+
+    assert listener.get_menu() == {}
+    assert listener.get_health().runtime_confirmed is False
+    assert len(errors) == 1 and "DCS menu link lost" in errors[0]
+
+    # The invalidation reset the session/revision floor, so the colliding process's next
+    # snapshot re-establishes the map without any restart.
+    listener._handle_datagram(_datagram([_entry("NEW MISSION", 3)], revision=1))
+    assert listener.get_menu() == {"NEW MISSION": 3}
+
+
+def test_accepted_datagrams_stamp_liveness_for_new_revision_and_new_session() -> None:
+    listener = MissionMenuListener(port=0, debounce_seconds=0)
+    listener._handle_datagram(_datagram([_entry("A", 0)], revision=1))
+
+    # A newer same-session revision is accepted and refreshes the staleness clock.
+    listener._last_datagram_monotonic = 0.0
+    listener._handle_datagram(_datagram([_entry("B", 1)], revision=2))
+    assert listener._last_datagram_monotonic is not None
+    assert listener._last_datagram_monotonic > 0.0
+
+    # A genuinely new session id resets the revision floor and also stamps liveness.
+    listener._last_datagram_monotonic = 0.0
+    listener._handle_datagram(_datagram([_entry("C", 2)], session="dcs-session-2", revision=1))
+    assert listener._last_datagram_monotonic is not None
+    assert listener._last_datagram_monotonic > 0.0
+    assert listener.get_menu() == {"C": 2}
+
+
 def _overflow_marker(
     *,
     session: str = "dcs-session-1",
@@ -433,8 +480,25 @@ def test_stale_overflow_marker_older_than_the_committed_revision_is_ignored() ->
 
     assert listener.get_menu() == {"FLEX NORTH": 0}
     assert errors == []
-    assert listener._last_datagram_monotonic is not None
-    assert listener._last_datagram_monotonic > 0.0  # still proves the hook is alive
+    # No liveness credit: a stale marker may come from a colliding restarted DCS
+    # session, so it must not keep the TTL alive for the previous session's map.
+    assert listener._last_datagram_monotonic == 0.0
+
+
+def test_colliding_session_stale_overflow_marker_lets_the_ttl_expire() -> None:
+    errors: list[str] = []
+    listener = MissionMenuListener(port=0, debounce_seconds=0, on_error=errors.append)
+    listener._handle_datagram(_datagram([_entry("FLEX NORTH", 0)], revision=5))
+    base = listener._last_datagram_monotonic
+    assert base is not None
+
+    # A restarted DCS whose session id collides re-sends an old-revision overflow
+    # marker with every heartbeat; none of them may refresh the staleness clock.
+    listener._handle_datagram(_overflow_marker(revision=1))
+    listener._check_staleness(now=base + MENU_STALE_AFTER_SECONDS + 1)
+
+    assert listener.get_menu() == {}
+    assert any("link lost" in message for message in errors)
 
 
 def test_overflow_marker_rewarns_after_a_ttl_invalidation() -> None:
@@ -563,6 +627,65 @@ def test_unexpected_recvfrom_error_invalidates_the_map_and_reports_once(
     assert health.error is not None and "stopped unexpectedly" in health.error
     assert updates == [1, 0]
     assert len(errors) == 1 and "socket died" in errors[0]
+
+
+def test_unexpected_datagram_handling_error_invalidates_the_map_and_reports_once(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # E1: the port is unauthenticated, so a datagram can trigger a fault no handler
+    # anticipated (e.g. a RecursionError escaping a parse helper). Letting it kill the
+    # loop without invalidation would leave the settled map dispatchable forever with
+    # the TTL dead and health still reporting the listener bound — silent wrong
+    # dispatch after the next mission load. It must fail closed exactly like an
+    # unexpected recvfrom OSError.
+    updates: list[int] = []
+    errors: list[str] = []
+    listener = MissionMenuListener(
+        port=0, debounce_seconds=0, on_update=updates.append, on_error=errors.append
+    )
+    listener._handle_datagram(_datagram([_entry("FLEX NORTH", 0)]))
+    assert listener.get_menu() == {"FLEX NORTH": 0}
+
+    def _explode(_data: bytes) -> None:
+        raise RecursionError("maximum recursion depth exceeded")
+
+    monkeypatch.setattr(listener, "_handle_datagram", _explode)
+    # Two datagrams scripted: the loop must die on the FIRST (terminal), so the second
+    # is never handled and the failure is reported exactly once.
+    _run_serve(monkeypatch, listener, [b"hostile", b"never handled"])
+
+    assert listener.get_menu() == {}
+    assert listener.get_entries() == ()
+    health = listener.get_health()
+    assert health.listener_bound is False
+    assert health.runtime_confirmed is False
+    assert health.session_id is None
+    assert health.revision is None
+    assert health.error is not None and "stopped unexpectedly" in health.error
+    assert updates == [1, 0]
+    assert len(errors) == 1 and "maximum recursion depth exceeded" in errors[0]
+
+
+def test_deeply_nested_json_datagram_is_invalid_and_does_not_kill_the_loop(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # E1: json.loads(b"[" * 20000) raises RecursionError, not JSONDecodeError. Such a
+    # datagram is garbage like any other — it must be ignored (loop survives, no error
+    # reported) and a later valid snapshot must still be handled.
+    errors: list[str] = []
+    listener = MissionMenuListener(port=0, debounce_seconds=0, on_error=errors.append)
+    listener._handle_datagram(_datagram([_entry("FLEX NORTH", 0)]))
+
+    _run_serve(
+        monkeypatch,
+        listener,
+        [b"[" * 20000, _datagram([_entry("NEW", 1)], revision=2)],
+    )
+
+    assert listener.get_menu() == {"NEW": 1}
+    assert errors == []
+    assert listener.get_health().error is None
+    assert listener.get_health().runtime_confirmed is True
 
 
 def test_requested_stop_socket_close_is_not_reported_as_a_failure(

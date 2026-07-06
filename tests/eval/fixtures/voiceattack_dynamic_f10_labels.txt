@@ -4,3 +4,7 @@
 # through to the delegate resolver and keeps its typed F10 target.
 SMOKE [RED]
 [ADMIN] Options
+# Exact live F10 label that is ALSO a complete structural instantiation of the
+# "Chaff Program [1..5]" profile pattern: ADR-0012 kind priority — the mission
+# doAction must win over the VoiceAttack rewrite (priority-inversion regression).
+CHAFF PROGRAM 3

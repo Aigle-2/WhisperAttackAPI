@@ -14,6 +14,7 @@ import html
 import json
 import os
 import re
+import tempfile
 import unicodedata
 from collections.abc import Iterable
 from html.parser import HTMLParser
@@ -39,6 +40,30 @@ def default_data_dir() -> Path:
     """Return the per-user VAIVOX data directory the app loaders read (ADR-0005)."""
     base = os.getenv("LOCALAPPDATA") or str(Path.home())
     return Path(base) / "VAIVOX"
+
+
+def _atomic_write_text(path: Path, body: str) -> None:
+    """Write ``body`` to ``path`` via a same-directory temp file + atomic replace.
+
+    A crash mid-write must never leave a truncated output: its fresh mtime would make
+    the staleness check treat it as up to date, silently degrading matching until the
+    sources change again. Writing to a temp file in the target directory and swapping it
+    in with :meth:`Path.replace` (``os.replace``) means readers only ever see the old or
+    the new complete file (same pattern as the JSONL repository's ``_atomic_write``).
+    Failures propagate to the caller; an orphaned ``.tmp`` file may remain.
+    """
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with tempfile.NamedTemporaryFile(
+        "w",
+        encoding="utf-8",
+        dir=path.parent,
+        prefix=f".{path.name}.",
+        suffix=".tmp",
+        delete=False,
+    ) as tmp:
+        tmp.write(body)
+        tmp_path = Path(tmp.name)
+    tmp_path.replace(path)
 
 
 TECHNICAL_WORDS = {
@@ -966,8 +991,7 @@ def write_keyterms(path: Path, keyterms: list[str], vaicom_root: Path, saved_gam
         "",
     ]
     lines.extend(keyterms)
-    path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text("\n".join(lines) + "\n", encoding="utf-8")
+    _atomic_write_text(path, "\n".join(lines) + "\n")
 
 
 def _discovery_candidates() -> list[Path]:
@@ -1289,8 +1313,7 @@ def write_phrase_index(
         "",
     ]
     lines.extend(phrases)
-    path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text("\n".join(lines) + "\n", encoding="utf-8")
+    _atomic_write_text(path, "\n".join(lines) + "\n")
 
 
 def write_command_catalog(
@@ -1314,8 +1337,7 @@ def write_command_catalog(
             for entry in entries
         ],
     }
-    path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text(json.dumps(payload, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+    _atomic_write_text(path, json.dumps(payload, indent=2, sort_keys=True) + "\n")
 
 
 def _first_xml_value(text: str, tag: str) -> str:

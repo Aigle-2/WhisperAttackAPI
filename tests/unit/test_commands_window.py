@@ -1,13 +1,18 @@
-"""Unit tests for the commands-window pure helpers (sort + filter).
+"""Unit tests for the commands-window pure helpers (sort + filter) and poll resilience.
 
 The Tk widgets in :mod:`vaivox.infrastructure.ui.commands_window` need a display, but the
 list-building logic is pure and is what matters: alphabetical ordering, de-duplication, and
-the live search filter. These pin that logic without a UI.
+the live search filter. These pin that logic without a UI. The ``_poll`` loop is likewise
+driven display-free on a bare instance with fake tabs/window, pinning that a failing tab
+refresh never kills the reschedule and that a destroyed window stops the poll cleanly.
 """
 
 from __future__ import annotations
 
+from tkinter import TclError
+
 from vaivox.infrastructure.ui.commands_window import (
+    VaivoxCommands,
     aircraft_scope_options,
     display_command_entry,
     filter_command_entries,
@@ -258,3 +263,100 @@ def test_filter_command_entries_matches_dynamic_pattern_examples():
 
     assert filter_command_entries([entry], "tacan 96") == [entry]
     assert filter_command_entries([entry], "000-199") == [entry]
+
+
+# -- poll resilience (no display: bare instance + fake tabs/window) ---------------------
+
+
+class _FakeTab:
+    """A tab whose refresh raises the queued errors first, then succeeds."""
+
+    def __init__(self, errors=()):
+        self._errors = list(errors)
+        self.refreshes = 0
+
+    def refresh(self):
+        if self._errors:
+            raise self._errors.pop(0)
+        self.refreshes += 1
+
+
+class _FakeWindow:
+    """Records ``after`` reschedules; existence is togglable to simulate teardown."""
+
+    def __init__(self, exists=True):
+        self.exists = exists
+        self.after_calls = []
+
+    def winfo_exists(self):
+        if isinstance(self.exists, BaseException):
+            raise self.exists
+        return self.exists
+
+    def after(self, interval, callback):
+        self.after_calls.append((interval, callback))
+        return f"after#{len(self.after_calls)}"
+
+
+def _bare_commands_window(tabs, window) -> VaivoxCommands:
+    """Build a poll-testable instance without running the Tk-heavy constructor."""
+    instance = VaivoxCommands.__new__(VaivoxCommands)
+    instance._tabs = tabs
+    instance._window = window
+    instance._after_id = None
+    return instance
+
+
+def test_poll_survives_a_tab_refresh_error_and_keeps_polling():
+    """One raising tab must not abort the reschedule or starve the other tabs."""
+    flaky = _FakeTab(errors=[ValueError("source exploded")])
+    healthy = _FakeTab()
+    window = _FakeWindow()
+    commands = _bare_commands_window([flaky, healthy], window)
+
+    commands._poll()
+
+    # The healthy tab still refreshed and the poll rescheduled despite the error.
+    assert healthy.refreshes == 1
+    assert len(window.after_calls) == 1
+    assert commands._after_id == "after#1"
+
+    commands._poll()
+
+    # The flaky tab recovers on the next tick; polling is still alive.
+    assert flaky.refreshes == 1
+    assert healthy.refreshes == 2
+    assert len(window.after_calls) == 2
+
+
+def test_poll_survives_a_tcl_error_from_a_tab():
+    torn_down = _FakeTab(errors=[TclError("invalid command name")])
+    healthy = _FakeTab()
+    window = _FakeWindow()
+    commands = _bare_commands_window([torn_down, healthy], window)
+
+    commands._poll()
+
+    assert healthy.refreshes == 1
+    assert len(window.after_calls) == 1
+
+
+def test_poll_stops_cleanly_when_window_no_longer_exists():
+    window = _FakeWindow(exists=False)
+    commands = _bare_commands_window([_FakeTab()], window)
+
+    commands._poll()
+
+    assert window.after_calls == []
+    assert commands._after_id is None
+
+
+def test_poll_stops_cleanly_when_existence_check_raises_tcl_error():
+    """A destroyed interpreter (TclError from winfo_exists) ends the poll, no raise."""
+    window = _FakeWindow(exists=TclError("application has been destroyed"))
+    commands = _bare_commands_window([_FakeTab()], window)
+
+    commands._poll()
+
+    assert window.after_calls == []
+    assert commands._after_id is None

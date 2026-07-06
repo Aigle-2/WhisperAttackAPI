@@ -27,7 +27,7 @@ def _panel(tmp_path: Path, content: str = _STOCK) -> Path:
 
 def test_render_hook_includes_port_type_and_markers() -> None:
     lua = render_hook(33493)
-    assert "VAIVOX_F10_HOOK v9" in lua
+    assert "VAIVOX_F10_HOOK v10" in lua
     assert "BEGIN" in lua and "END" in lua
     assert "33493" in lua
     assert "vaivox.f10menu" in lua
@@ -38,6 +38,24 @@ def test_render_hook_includes_port_type_and_markers() -> None:
     assert "entries = entries" in lua
     assert "path = append_path(path, nil)" in lua
     assert "LoGetSelfData" in lua
+
+
+def test_render_hook_salts_the_session_id_against_table_address_reuse() -> None:
+    """Bug E3: a bare table address can repeat across DCS restarts (heap layout reuse).
+
+    A reused session id would restart the hook's revision below the listener's floor and
+    keep the previous process's ActionIndex map dispatchable. The v10 hook therefore salts
+    the id with ``os.time`` (pcall-guarded — the sanitized GUI environment may withhold it)
+    plus a second, later table address so restarts never share a session id.
+    """
+    lua = render_hook(33493)
+
+    assert "local session = base.tostring({})" in lua
+    assert "if base.os and base.os.time then return base.os.time() end" in lua
+    assert 'session = session .. "-" .. base.tostring(salt)' in lua
+    assert 'session = session .. "-" .. base.tostring({})' in lua
+    # The time read is pcall-guarded so a sanitized environment degrades, never errors.
+    assert "local ok_salt, salt = base.pcall(function()" in lua
 
 
 def test_render_hook_republishes_an_unchanged_revision_as_a_heartbeat() -> None:

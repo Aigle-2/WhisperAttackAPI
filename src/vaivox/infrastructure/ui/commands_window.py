@@ -18,6 +18,7 @@ without the UI stack installed (matching the other ``infrastructure/ui`` adapter
 
 from __future__ import annotations
 
+import logging
 from collections.abc import Callable, Iterable, Mapping, Sequence
 from typing import TYPE_CHECKING, Any
 
@@ -36,6 +37,8 @@ if TYPE_CHECKING:
     from tkinter.font import Font
 
     from ttkbootstrap import Window
+
+_LOGGER = logging.getLogger(__name__)
 
 #: How often (ms) each tab re-reads its command source to pick up hot-reloads.
 _POLL_INTERVAL_MS = 1000
@@ -727,10 +730,34 @@ class VaivoxCommands:
             self._tabs[0].focus_search()
 
     def _poll(self) -> None:
-        """Re-read every tab's source and reschedule (live hot-reload tracking)."""
+        """Re-read every tab's source and reschedule (live hot-reload tracking).
+
+        Each tab refresh is guarded individually: a single failing source (or a
+        widget torn down mid-refresh) must never abort the ``after`` callback before
+        the reschedule, or polling would silently stop for good. The reschedule only
+        stops cleanly once the window itself is gone.
+        """
+        from tkinter import TclError
+
         for tab in self._tabs:
-            tab.refresh()
-        self._after_id = self._window.after(_POLL_INTERVAL_MS, self._poll)
+            try:
+                tab.refresh()
+            except TclError:
+                # Teardown race: the window is closing and the tab's widgets are
+                # already destroyed. The existence check below stops the poll.
+                _LOGGER.debug("Commands-window tab refresh hit destroyed widgets.", exc_info=True)
+            except Exception:
+                _LOGGER.warning(
+                    "Commands-window tab refresh failed; keeping the poll alive.", exc_info=True
+                )
+        try:
+            if not self._window.winfo_exists():
+                self._after_id = None
+                return
+            self._after_id = self._window.after(_POLL_INTERVAL_MS, self._poll)
+        except TclError:
+            # The window (or the whole Tk interpreter) went away: stop polling.
+            self._after_id = None
 
     def _close(self) -> None:
         """Cancel the poll timer, notify the owner, and destroy the window."""

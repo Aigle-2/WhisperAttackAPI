@@ -62,6 +62,36 @@ def test_rank_tie_break_is_ascending_id_under_descending_sort() -> None:
     assert [g.id for g in ranked] == ["a", "b", "c"]
 
 
+def test_rank_tie_break_orders_prefix_ids_ascending() -> None:
+    """Prefix pairs ("a" vs "ab") must still tie-break ascending.
+
+    The old negated-codepoint key trick sorted "ab" before "a" under the outer
+    ``reverse=True`` because a longer negated tuple compares *less* than its prefix,
+    which the reversal then promoted. Pin true ascending-id order for prefix ids.
+    """
+    governor = VocabularyGovernor()
+    same = {"last_used": _NOW, "hits": 5}
+    short = _governed("a", **same)
+    longer = _governed("ab", **same)
+    longest = _governed("abc", **same)
+    other = _governed("b", **same)
+
+    ranked = governor.rank([longer, other, longest, short])
+
+    assert [g.id for g in ranked] == ["a", "ab", "abc", "b"]
+
+
+def test_rank_prefix_tie_break_only_applies_within_equal_recency_and_hits() -> None:
+    governor = VocabularyGovernor()
+    # "ab" is fresher than "a": recency dominates, id never overrides it.
+    stale_short = _governed("a", last_used=_NOW - timedelta(days=1), hits=5)
+    fresh_longer = _governed("ab", last_used=_NOW, hits=5)
+
+    ranked = governor.rank([stale_short, fresh_longer])
+
+    assert [g.id for g in ranked] == ["ab", "a"]
+
+
 # -- eviction ------------------------------------------------------------------------
 
 

@@ -50,13 +50,15 @@ class VocabularyGovernor:
             A new list sorted by descending ``last_used``, then descending ``hits``,
             then ascending ``id`` (a deterministic tie-break).
         """
+        # Two-pass stable sort: a preliminary ascending-id pass, then the descending
+        # (recency, hits) pass. ``sorted(..., reverse=True)`` is stable — equal keys
+        # keep their input order — so ties come out in plain ascending id order,
+        # including prefix pairs ("a" before "ab") that a negated-codepoint key trick
+        # would mis-order.
+        by_id = sorted(entries, key=lambda governed: governed.id)
         return sorted(
-            entries,
-            key=lambda governed: (
-                governed.usage.last_used,
-                governed.usage.hits,
-                _negate_id_sort(governed.id),
-            ),
+            by_id,
+            key=lambda governed: (governed.usage.last_used, governed.usage.hits),
             reverse=True,
         )
 
@@ -154,14 +156,3 @@ class VocabularyGovernor:
 def _norm(token: str) -> str:
     """Normalize a token for provenance comparison (strip + casefold)."""
     return token.strip().casefold()
-
-
-def _negate_id_sort(entry_id: str) -> tuple[int, ...]:
-    """Map an id to a key that sorts ascending under the outer ``reverse=True``.
-
-    The outer ``sorted`` runs with ``reverse=True`` so recency/frequency sort
-    descending; the id tie-break must still sort *ascending*. Negating each code point
-    inverts the order, cancelling the outer reversal so equal-recency entries come out
-    in plain ascending id order.
-    """
-    return tuple(-ord(char) for char in entry_id)

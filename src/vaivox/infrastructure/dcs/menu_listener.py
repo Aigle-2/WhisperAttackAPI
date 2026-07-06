@@ -25,12 +25,16 @@ the settled map (fail closed — the old handles are stale) and warns once per r
 ("mission menu too large"), while still stamping liveness so the heartbeat TTL does not
 fire on top. An older hook simply never sends the marker.
 
-The TTL itself is only as alive as the receive loop, so the loop fails closed too: an
-unexpected socket error kills the loop **and** invalidates the settled map immediately
+The TTL itself is only as alive as the receive loop, so the loop fails closed too: any
+unexpected error — a socket failure *or* an exception escaping datagram handling or the
+staleness evaluation — kills the loop **and** invalidates the settled map immediately
 (same effects as a TTL expiry), reporting once through ``on_error``. Staleness is also
 evaluated on the datagram-received path — not just the silent receive tick — so a flood
-of invalid datagrams (which never stamp liveness) cannot starve the TTL. Listener death
-is terminal but noisy and fail-closed: no re-bind is attempted; restarting VAIVOX
+of invalid datagrams (which never stamp liveness) cannot starve the TTL. Malformed
+datagrams (including pathologically deep-nested JSON, which raises ``RecursionError``
+rather than ``JSONDecodeError``) are classified as invalid and ignored without killing
+the loop; only an error the listener cannot classify is terminal. Listener death is
+terminal but noisy and fail-closed: no re-bind is attempted; restarting VAIVOX
 re-establishes the link.
 """
 
@@ -157,7 +161,8 @@ class MissionMenuListener:
             on_error: Optional callback invoked when the listener cannot bind, when
                 heartbeat silence invalidates the settled map, when the hook reports an
                 oversized (undeliverable) menu snapshot, or when the receive loop dies
-                on an unexpected socket error (terminal, fail-closed).
+                on an unexpected error — a socket failure or an exception escaping
+                datagram handling (terminal, fail-closed).
             debounce_seconds: Quiet window before a cumulative snapshot becomes authoritative.
             stale_after_seconds: Heartbeat silence beyond which the settled map is invalidated.
         """
@@ -251,38 +256,52 @@ class MissionMenuListener:
             self._error = None
         _LOGGER.info("F10 menu listener bound %s:%s", self._host, self._port)
         while self._running:
+            data: bytes | None
             try:
                 data, _addr = self._socket.recvfrom(_RECV_BUFFER_BYTES)
             except TimeoutError:  # socket.timeout: no datagram this tick, evaluate staleness
-                self._check_staleness()
-                continue
+                data = None
             except OSError as error:
                 # ``stop()`` flips ``_running`` before closing the socket, so an OSError
                 # while still running is an unexpected loop death, not a requested stop.
                 if self._running:
                     self._fail_listener(error)
                 break
-            self._handle_datagram(data)
-            # A datagram flood faster than the receive tick (e.g. invalid payloads that
-            # never stamp liveness) must not starve the TTL, so staleness is evaluated
-            # on the receive path too, not only on the silent timeout tick.
-            self._check_staleness()
+            try:
+                if data is not None:
+                    self._handle_datagram(data)
+                # A datagram flood faster than the receive tick (e.g. invalid payloads that
+                # never stamp liveness) must not starve the TTL, so staleness is evaluated
+                # on the receive path too, not only on the silent timeout tick.
+                self._check_staleness()
+            except Exception as error:
+                # The port is unauthenticated, so a datagram can trigger a fault no handler
+                # anticipated. Letting it escape would kill the loop with the settled map
+                # still dispatchable (the TTL can never fire again, health still reports
+                # the listener bound) — silent wrong dispatch after the next mission load.
+                # Route it to the same fail-closed invalidation as an unexpected socket
+                # error: known-malformed datagrams are ignored upstream (`_decode_record`
+                # returns ``None``), so anything landing here is unclassifiable and
+                # therefore terminal.
+                self._fail_listener(error)
+                break
         with self._lock:
             self._listener_bound = False
 
-    def _fail_listener(self, error: OSError) -> None:
-        """Fail closed when the receive loop dies on an unexpected socket error.
+    def _fail_listener(self, error: BaseException) -> None:
+        """Fail closed when the receive loop dies on an unexpected error.
 
-        A dead loop can no longer observe heartbeats, so the staleness TTL would never
-        fire again — keeping the settled map dispatchable would leave stale handles
-        live forever, exactly the misfire class the TTL exists to prevent. The map is
-        therefore invalidated immediately (same effects as a TTL expiry: handles
-        cleared, overlay emptied) and ``on_error`` is notified once. The death is
-        terminal but noisy: no re-bind is attempted; restarting VAIVOX re-establishes
-        the live menu link.
+        Covers both an unexpected socket error and an exception escaping datagram
+        handling or the staleness evaluation. A dead loop can no longer observe
+        heartbeats, so the staleness TTL would never fire again — keeping the settled
+        map dispatchable would leave stale handles live forever, exactly the misfire
+        class the TTL exists to prevent. The map is therefore invalidated immediately
+        (same effects as a TTL expiry: handles cleared, overlay emptied) and
+        ``on_error`` is notified once. The death is terminal but noisy: no re-bind is
+        attempted; restarting VAIVOX re-establishes the live menu link.
 
         Args:
-            error: The socket error that killed the receive loop.
+            error: The error that killed the receive loop.
         """
         message = (
             f"F10 menu listener stopped unexpectedly ({error}); "
@@ -319,9 +338,6 @@ class MissionMenuListener:
             return
         immediate = snapshot.phase in {"loaded", "reset"}
         with self._lock:
-            # Any valid hook datagram (including a duplicate-revision heartbeat that is
-            # otherwise ignored) proves the DCS link is alive.
-            self._last_datagram_monotonic = time.monotonic()
             session_changed = snapshot.session_id != self._session_id
             current_revision = self._revision if snapshot.session_id == self._session_id else None
             pending_revision = (
@@ -334,8 +350,23 @@ class MissionMenuListener:
                 for revision in (current_revision, pending_revision, -1)
                 if revision is not None
             )
-            if snapshot.revision <= newest:
+            if snapshot.revision < newest:
+                # Rejected by the revision floor WITHOUT stamping liveness: a colliding
+                # session id from a NEW DCS process restarts revision at 1, and refreshing
+                # the TTL here would keep the previous process's ActionIndex map
+                # dispatchable forever. Left unstamped, the TTL expires, the invalidation
+                # resets the floor, and the next snapshot re-establishes the map.
                 return
+            if snapshot.revision == newest:
+                # A duplicate-revision re-send of the settled/pending snapshot — same
+                # session by construction (a different session yields ``newest == -1``,
+                # below any valid revision). Ignored for state, but the protocol-v7
+                # heartbeat proves the DCS link is alive.
+                self._last_datagram_monotonic = time.monotonic()
+                return
+            # Accepted: a newer same-session revision, or a genuinely new session that
+            # reset the floor. Only an accepted datagram proves the DCS link is alive.
+            self._last_datagram_monotonic = time.monotonic()
             # Any menu mutation invalidates the previously committed handles immediately.
             # The cumulative replacement becomes dispatchable only after its build settles.
             self._menu = {}
@@ -371,6 +402,9 @@ class MissionMenuListener:
 
         The marker proves the hook is alive (liveness is stamped so the heartbeat TTL does
         not also fire) but reports a menu mutation whose content could not be delivered.
+        A marker older than the committed revision earns no liveness credit: like a stale
+        snapshot, it may come from a colliding restarted DCS session whose map is not the
+        settled one, so it must not keep the TTL from expiring.
         Per the ADR-0012 contract, every incoming mutation invalidates the old map
         immediately — keeping stale handles dispatchable after a known menu change would
         let speech fire the wrong action. The hook re-sends the marker with each 5s
@@ -381,16 +415,17 @@ class MissionMenuListener:
             marker: The parsed overflow marker datagram.
         """
         with self._lock:
-            self._last_datagram_monotonic = time.monotonic()
             key = (marker.session_id, marker.revision)
             if key == self._overflow_warned:
+                self._last_datagram_monotonic = time.monotonic()
                 return  # the 5s heartbeat re-send of the same oversized revision
             if (
                 marker.session_id == self._session_id
                 and self._revision is not None
                 and marker.revision < self._revision
             ):
-                return  # stale marker older than the committed snapshot
+                return  # stale marker older than the committed snapshot: no liveness credit
+            self._last_datagram_monotonic = time.monotonic()
             self._overflow_warned = key
             self._menu = {}
             self._entries = ()
@@ -555,10 +590,17 @@ def menu_file_path(data_dir: str) -> Path:
 
 
 def _decode_record(data: bytes) -> dict[str, object] | None:
-    """Decode one datagram into a current-protocol hook record, or ``None``."""
+    """Decode one datagram into a current-protocol hook record, or ``None``.
+
+    ``RecursionError`` is classified as malformed alongside the decode errors: a
+    pathologically deep-nested JSON payload (e.g. thousands of ``[``) blows the
+    recursion limit inside ``json.loads`` *before* a ``JSONDecodeError`` can be
+    raised, and the port is unauthenticated — such a datagram must be ignored like
+    any other garbage, not kill the receive loop.
+    """
     try:
         record = json.loads(bytes(data).decode("utf-8"))
-    except (UnicodeDecodeError, json.JSONDecodeError):
+    except (UnicodeDecodeError, json.JSONDecodeError, RecursionError):
         return None
     if not isinstance(record, dict) or record.get("type") != _MESSAGE_TYPE:
         return None

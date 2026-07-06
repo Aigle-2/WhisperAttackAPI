@@ -229,10 +229,51 @@ def test_hand_added_source_without_usage_is_never_used(tmp_path) -> None:
     assert governed.usage.last_used == datetime.fromtimestamp(0)
 
 
-def test_unknown_origin_defaults_to_default(tmp_path) -> None:
+def test_unknown_origin_fails_closed_to_learned(tmp_path) -> None:
+    """A present-but-unrecognized origin must never promote an entry to DEFAULT.
+
+    DEFAULT is eviction-proof (ADR-0004 §3), so a corrupted origin field defaulting
+    to DEFAULT would silently protect a learned entry forever. Corruption fails
+    closed to LEARNED (evictable) instead.
+    """
     source = tmp_path / "fuzzy_word.jsonl"
     source.write_text(
         json.dumps({"id": "x", "term": "y", "aliases": [], "origin": "bogus"}) + "\n",
+        encoding="utf-8",
+    )
+
+    governed = JsonlVocabularyRepository(str(tmp_path)).load(_KIND)[0]
+
+    assert governed.entry.origin is VocabularyOrigin.LEARNED
+
+
+def test_non_string_origin_fails_closed_to_learned(tmp_path) -> None:
+    source = tmp_path / "fuzzy_word.jsonl"
+    source.write_text(
+        json.dumps({"id": "x", "term": "y", "aliases": [], "origin": 7})
+        + "\n"
+        + json.dumps({"id": "n", "term": "z", "aliases": [], "origin": None})
+        + "\n",
+        encoding="utf-8",
+    )
+
+    by_id = {g.id: g for g in JsonlVocabularyRepository(str(tmp_path)).load(_KIND)}
+
+    # Present-but-invalid values (wrong type, explicit null) are corruption -> LEARNED.
+    assert by_id["x"].entry.origin is VocabularyOrigin.LEARNED
+    assert by_id["n"].entry.origin is VocabularyOrigin.LEARNED
+
+
+def test_absent_origin_keeps_legacy_default_meaning(tmp_path) -> None:
+    """A hand-edited/legacy line with no origin field stays curated (DEFAULT).
+
+    Every repository write emits an explicit origin, so an absent field can only be
+    a hand-authored source line — curated content per the model's documented
+    dataclass default.
+    """
+    source = tmp_path / "fuzzy_word.jsonl"
+    source.write_text(
+        json.dumps({"id": "hand", "term": "Springfield"}) + "\n",
         encoding="utf-8",
     )
 

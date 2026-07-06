@@ -7,7 +7,12 @@ maintainer's manual step (the parse/transform/discovery logic is what is tested 
 
 from __future__ import annotations
 
+import tempfile
+
+import pytest
+
 import vaivox.infrastructure.vocabulary.vaicom_generator_core as generator
+from vaivox.infrastructure.vocabulary.command_catalog import CommandCatalogEntry
 from vaivox.infrastructure.vocabulary.phrase_index import load_phrase_index
 from vaivox.infrastructure.vocabulary.vaicom_generator_core import (
     discover_vaicom_root,
@@ -229,6 +234,71 @@ def test_phrase_index_round_trips_through_the_app_loader(tmp_path):
 
     # The app's loader reads exactly what the generator wrote (comments/blanks skipped).
     assert load_phrase_index(str(data_dir)) == index
+
+
+# Each generator output writer, invoked with only a target path (sources are labels).
+_OUTPUT_WRITERS = {
+    "keyterms": lambda path, root, saved: generator.write_keyterms(path, ["Texaco"], root, saved),
+    "phrase_index": lambda path, root, saved: generator.write_phrase_index(
+        path, ["Texaco request rejoin"], root, saved
+    ),
+    "command_catalog": lambda path, root, saved: generator.write_command_catalog(
+        path, [CommandCatalogEntry(phrase="Texaco request rejoin")], root, saved
+    ),
+}
+
+
+def _install_exploding_temp_file(monkeypatch):
+    """Make the atomic-write temp file fail partway through its first write."""
+    real_factory = tempfile.NamedTemporaryFile
+
+    def failing_factory(*args, **kwargs):
+        handle = real_factory(*args, **kwargs)
+        real_write = handle.write
+
+        def exploding_write(data):
+            real_write(data[: max(1, len(data) // 2)])  # leave a truncated temp file
+            raise OSError("simulated disk full mid-write")
+
+        handle.write = exploding_write
+        return handle
+
+    monkeypatch.setattr(tempfile, "NamedTemporaryFile", failing_factory)
+
+
+@pytest.mark.parametrize("write", list(_OUTPUT_WRITERS.values()), ids=list(_OUTPUT_WRITERS))
+def test_failed_write_preserves_the_previous_intact_output(tmp_path, monkeypatch, write):
+    # A crash mid-write must never leave a truncated file with a fresh mtime: is_stale
+    # would treat it as up to date and regeneration would silently never happen.
+    target = tmp_path / "output.txt"
+    old_content = "# previous intact generated content\nTexaco\n"
+    target.write_text(old_content, encoding="utf-8")
+    _install_exploding_temp_file(monkeypatch)
+
+    with pytest.raises(OSError, match="simulated disk full"):
+        write(target, tmp_path / "VAICOMPRO", tmp_path / "saved")
+
+    assert target.read_text(encoding="utf-8") == old_content
+
+
+@pytest.mark.parametrize("write", list(_OUTPUT_WRITERS.values()), ids=list(_OUTPUT_WRITERS))
+def test_failed_first_write_leaves_no_truncated_output(tmp_path, monkeypatch, write):
+    target = tmp_path / "output.txt"
+    _install_exploding_temp_file(monkeypatch)
+
+    with pytest.raises(OSError, match="simulated disk full"):
+        write(target, tmp_path / "VAICOMPRO", tmp_path / "saved")
+
+    assert not target.exists()  # an orphaned .tmp may remain; the target must not
+
+
+def test_successful_write_leaves_only_the_final_output(tmp_path):
+    target = tmp_path / "phrase_index.txt"
+
+    write_phrase_index(target, ["Texaco request rejoin"], tmp_path, tmp_path)
+
+    assert target.read_text(encoding="utf-8").endswith("Texaco request rejoin\n")
+    assert sorted(entry.name for entry in tmp_path.iterdir()) == ["phrase_index.txt"]
 
 
 def test_discover_vaicom_root_via_env_override(tmp_path, monkeypatch):

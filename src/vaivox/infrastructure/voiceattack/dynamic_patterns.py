@@ -11,12 +11,15 @@ Safety contract (ADR-0008/ADR-0011): only a *complete, ordered* utterance may re
 dynamic pattern — every input token must be consumed by the pattern's elements in profile
 order, required slots must be spoken (a slot value is never defaulted), and no unmatched
 tokens are tolerated. Anything partial or garbled falls through to the delegate resolver
-so the conservative three-band abstain discipline stays in charge. Two further guards
+so the conservative three-band abstain discipline stays in charge. Three further guards
 keep the decorator honest: only surfaces whose dispatch target is a static
 ``VoiceAttackCommand`` are treated as profile patterns (a bracketed mission-F10 label is
 never rewritten into a VoiceAttack dispatch — it falls through so the typed F10 path and
-its availability fail-closed stay in charge), and a strict rank tie between matches that
-would dispatch *different* concrete commands abstains instead of picking the first.
+its availability fail-closed stay in charge); a strict rank tie between matches that
+would dispatch *different* concrete commands abstains instead of picking the first; and
+(ADR-0012 kind priority) an utterance the delegate resolves *exactly* to a live,
+available mission-F10 action dispatches the mission ``doAction`` — a structural profile
+match never preempts it onto the VoiceAttack transport.
 """
 
 from __future__ import annotations
@@ -30,6 +33,7 @@ from vaivox.domain.commands.model import (
     CommandResolution,
     CommandResolutionDecision,
     CommandSurface,
+    VaicomF10Action,
     VoiceAttackCommand,
 )
 
@@ -173,28 +177,73 @@ class VoiceAttackDynamicCommandMatcher:
         Only a complete, ordered match of a pattern may resolve here (score 100 is then a
         true structural exact match, not synthetic confidence). Partial or garbled
         evidence never resolves — it falls through to the delegate resolver so the
-        conservative abstain bands apply.
+        conservative abstain bands apply. Even a structural match yields when the
+        delegate resolves the utterance *exactly* to a live, available mission-F10
+        action (ADR-0012 kind priority): the mission ``doAction`` dispatch wins and is
+        never silently rewritten onto the VoiceAttack transport.
         """
         match = _best_dynamic_match(text, self._delegate.surfaces, self._get_current_aircraft())
-        if match is not None:
-            surface = CommandSurface(
-                id=match.surface.id,
-                label=match.surface.label,
-                aliases=match.surface.aliases,
-                source=match.surface.source,
-                scope=match.surface.scope,
-                dispatch_target=VoiceAttackCommand(match.command_text),
-                semantic_aliases=match.surface.semantic_aliases,
-                available=match.surface.available,
-                unavailable_reason=match.surface.unavailable_reason,
-            )
-            return CommandResolution(
-                CommandResolutionDecision.RESOLVED,
-                surface=surface,
-                matched_alias=match.surface.label,
-                score=100.0,
-            )
-        return self._delegate.resolve(text)
+        if match is None:
+            return self._delegate.resolve(text)
+        delegate_f10 = self._exact_f10_resolution(text)
+        if delegate_f10 is not None:
+            return delegate_f10
+        surface = CommandSurface(
+            id=match.surface.id,
+            label=match.surface.label,
+            aliases=match.surface.aliases,
+            source=match.surface.source,
+            scope=match.surface.scope,
+            dispatch_target=VoiceAttackCommand(match.command_text),
+            semantic_aliases=match.surface.semantic_aliases,
+            available=match.surface.available,
+            unavailable_reason=match.surface.unavailable_reason,
+        )
+        return CommandResolution(
+            CommandResolutionDecision.RESOLVED,
+            surface=surface,
+            matched_alias=match.surface.label,
+            score=100.0,
+        )
+
+    def _exact_f10_resolution(self, text: str) -> CommandResolution | None:
+        """Return the delegate resolution when a live F10 surface outranks a match.
+
+        ADR-0012 kind priority: an utterance that is *both* an exact live mission-F10
+        surface and a complete structural instantiation of a static profile pattern
+        must dispatch the mission action, never the VoiceAttack command. Only an
+        exact-class delegate resolution (score 100 — the whole-query exact, anchored
+        callsign, and embedded-label phases) to an *available* ``VaicomF10Action``
+        preempts the structural match. A fuzzy F10 resolution (score below 100), an
+        abstention/raw, a static VoiceAttack resolution, or an unavailable (rejected)
+        F10 surface all leave the structural exact match in charge — the dynamic
+        matcher must still beat a fuzzy/snapped static delegate resolution, and an
+        unavailable F10 surface must not shadow the live structural alternative. The
+        delegate is consulted at most once per utterance, and only when its catalog
+        holds a live F10 surface at all.
+
+        Args:
+            text: The reconciled utterance being resolved.
+
+        Returns:
+            The winning delegate resolution, or ``None`` when the dynamic structural
+            match may dispatch.
+        """
+        if not any(
+            surface.available and isinstance(surface.dispatch_target, VaicomF10Action)
+            for surface in self._delegate.surfaces
+        ):
+            return None
+        resolution = self._delegate.resolve(text)
+        if (
+            resolution.decision is CommandResolutionDecision.RESOLVED
+            and resolution.surface is not None
+            and resolution.surface.available
+            and isinstance(resolution.surface.dispatch_target, VaicomF10Action)
+            and resolution.score >= 100.0
+        ):
+            return resolution
+        return None
 
 
 type CallableAircraft = Callable[[], str | None]

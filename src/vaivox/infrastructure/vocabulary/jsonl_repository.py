@@ -307,7 +307,7 @@ def _entry_from_record(line: str, kind: VocabularyKind) -> VocabularyEntry | Non
         return None
     raw_aliases = record.get("aliases", [])
     aliases = tuple(str(alias) for alias in raw_aliases) if isinstance(raw_aliases, list) else ()
-    origin = _origin_from_value(record.get("origin"))
+    origin = _origin_from_value(record.get("origin", _ORIGIN_ABSENT))
     return VocabularyEntry(id=entry_id, kind=kind, term=term, aliases=aliases, origin=origin)
 
 
@@ -329,14 +329,38 @@ def _merge_entries(existing: VocabularyEntry, incoming: VocabularyEntry) -> Voca
     )
 
 
+#: Sentinel distinguishing a truly absent ``"origin"`` field from an explicit null.
+_ORIGIN_ABSENT = object()
+
+
 def _origin_from_value(value: object) -> VocabularyOrigin:
-    """Map a stored origin string to the enum, defaulting to ``DEFAULT`` if unknown."""
+    """Map a stored origin field to the enum, failing closed on corruption.
+
+    An **absent** field keeps the documented legacy meaning: every repository write
+    (:func:`_record_from_entry`, and the migration through it) emits an explicit
+    ``origin``, so a line without one is a hand-edited/legacy source line — curated
+    content, hence ``DEFAULT`` (matching the :class:`VocabularyEntry` dataclass
+    default). Any **present but invalid** value (unrecognized string, null, wrong
+    type) is treated as corruption and maps to ``LEARNED`` (evictable): defaulting
+    corruption to ``DEFAULT`` would silently promote a learned entry to
+    eviction-proof protected status (ADR-0004 §3), so it fails closed instead.
+
+    Args:
+        value: The raw ``"origin"`` field from the JSONL record, or
+            :data:`_ORIGIN_ABSENT` when the field is missing.
+
+    Returns:
+        ``DEFAULT`` for a valid ``"default"`` or an absent field; the parsed enum for
+        a valid ``"learned"``; ``LEARNED`` for anything else.
+    """
+    if value is _ORIGIN_ABSENT:
+        return VocabularyOrigin.DEFAULT
     if isinstance(value, str):
         try:
             return VocabularyOrigin(value)
         except ValueError:
             pass
-    return VocabularyOrigin.DEFAULT
+    return VocabularyOrigin.LEARNED
 
 
 def _record_from_usage(stats: UsageStats) -> dict[str, object]:

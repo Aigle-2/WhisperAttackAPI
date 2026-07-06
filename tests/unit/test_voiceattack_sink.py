@@ -206,6 +206,55 @@ def test_send_with_malformed_reply_is_unknown():
     assert StatusLevel.SUCCESS in reporter.levels()
 
 
+def test_send_with_pathologically_nested_reply_is_unknown():
+    # E1-bis: a hostile deep-nested JSON reply makes json.loads raise RecursionError
+    # (not JSONDecodeError). It must degrade to unknown parity like any other malformed
+    # reply — never escape send() and crash the PTT route for the utterance.
+    def handler(conn, _received):
+        conn.sendall(b"[" * 20000 + b"\n")
+
+    server = _OneShotServer(handler)
+    reporter = FakeReporter()
+    sink = VoiceAttackCommandSink(server.host, server.port, reporter)
+    try:
+        outcome = sink.send("go")
+    finally:
+        server.close()
+
+    assert outcome == CommandDelivery(delivered=True, match=None)
+    assert StatusLevel.SUCCESS in reporter.levels()  # delivered, reply just unreadable
+    assert StatusLevel.ERROR not in reporter.levels()  # a parse fault is not transport
+
+
+def test_send_parse_layer_fault_degrades_to_unknown_not_transport_failure(monkeypatch):
+    # E1-bis defense in depth: even if a reply slips past parse_match_outcome's guards
+    # and the parse layer RAISES, the sink must contain it — the command DID reach
+    # VoiceAttack, so the result is delivered=True with an unknown match, never an
+    # exception and never a misclassified delivered=False.
+    def handler(conn, _received):
+        conn.sendall(protocol.build_reply(True, "go"))
+
+    def _exploding_parse(_data):
+        raise RecursionError("maximum recursion depth exceeded")
+
+    monkeypatch.setattr(
+        "vaivox.infrastructure.voiceattack.sink.protocol.parse_match_outcome",
+        _exploding_parse,
+    )
+    server = _OneShotServer(handler)
+    reporter = FakeReporter()
+    sink = VoiceAttackCommandSink(server.host, server.port, reporter)
+    try:
+        outcome = sink.send("go")
+    finally:
+        server.close()
+
+    assert outcome == CommandDelivery(delivered=True, match=None)
+    assert server.received == b"go"
+    assert StatusLevel.SUCCESS in reporter.levels()
+    assert StatusLevel.ERROR not in reporter.levels()
+
+
 def test_send_times_out_when_plugin_never_replies():
     release = threading.Event()
 

@@ -236,6 +236,147 @@ def test_unavailable_bracketed_f10_label_stays_fail_closed() -> None:
     assert resolution.decision is not CommandResolutionDecision.RESOLVED
 
 
+def test_exact_available_f10_label_wins_over_a_structural_dynamic_match() -> None:
+    # Bug E2 (priority inversion): "RADAR FOCUS TARGET 5" is both a live mission-F10
+    # menu item and a complete structural instantiation of the static
+    # "Radar Focus Target [1..20]" profile pattern. ADR-0012 kind priority: the mission
+    # doAction must win — the dynamic matcher must not silently rewrite the utterance
+    # onto the VoiceAttack transport.
+    matcher = VoiceAttackDynamicCommandMatcher(
+        CommandSurfaceResolver(
+            [_surface("Radar Focus Target [1..20]"), _f10_surface("RADAR FOCUS TARGET 5")]
+        ),
+        lambda: None,
+    )
+
+    resolution = matcher.resolve("radar focus target 5")
+
+    assert resolution.decision is CommandResolutionDecision.RESOLVED
+    assert resolution.surface is not None
+    assert isinstance(resolution.surface.dispatch_target, VaicomF10Action)
+    assert resolution.surface.dispatch_target.label == "RADAR FOCUS TARGET 5"
+
+
+def test_exact_available_f10_label_wins_for_multi_digit_slot_patterns() -> None:
+    # Same inversion through a multi-digit numeric run: F10 "SET TACAN 59" vs the
+    # profile pattern "[Set;Select] TACAN [0..9] [0..9]".
+    matcher = VoiceAttackDynamicCommandMatcher(
+        CommandSurfaceResolver(
+            [_surface("[Set;Select] TACAN [0..9] [0..9]"), _f10_surface("SET TACAN 59")]
+        ),
+        lambda: None,
+    )
+
+    resolution = matcher.resolve("set tacan 59")
+
+    assert resolution.decision is CommandResolutionDecision.RESOLVED
+    assert resolution.surface is not None
+    assert isinstance(resolution.surface.dispatch_target, VaicomF10Action)
+    assert resolution.surface.dispatch_target.label == "SET TACAN 59"
+
+
+def test_unavailable_f10_label_lets_the_dynamic_structural_match_dispatch() -> None:
+    # When the same-label F10 surface is unavailable the delegate would reject it, and
+    # the structural exact profile match is the live alternative: it dispatches the
+    # VoiceAttack command, mirroring the resolver's availability fall-through
+    # discipline (rejection stays terminal only when no alternative exists).
+    matcher = VoiceAttackDynamicCommandMatcher(
+        CommandSurfaceResolver(
+            [
+                _surface("Radar Focus Target [1..20]"),
+                _f10_surface("RADAR FOCUS TARGET 5", available=False),
+            ]
+        ),
+        lambda: None,
+    )
+
+    resolution = matcher.resolve("radar focus target 5")
+
+    assert resolution.decision is CommandResolutionDecision.RESOLVED
+    assert resolution.surface is not None
+    assert isinstance(resolution.surface.dispatch_target, VoiceAttackCommand)
+    assert resolution.surface.dispatch_target.command_name == "Radar Focus Target 5"
+
+
+def test_fuzzy_f10_resolution_does_not_preempt_a_structural_exact_match() -> None:
+    # An available F10 label that is only fuzzily close to the utterance (score < 100)
+    # must not hijack a complete structural instantiation of the profile pattern: the
+    # F10 priority rule applies to exact-class delegate resolutions only.
+    matcher = VoiceAttackDynamicCommandMatcher(
+        CommandSurfaceResolver(
+            [_surface("Radar Focus Target [1..20]"), _f10_surface("RADAR FOCUS TARGET 5")]
+        ),
+        lambda: None,
+    )
+
+    resolution = matcher.resolve("radar focus target 12")
+
+    assert resolution.decision is CommandResolutionDecision.RESOLVED
+    assert resolution.surface is not None
+    assert isinstance(resolution.surface.dispatch_target, VoiceAttackCommand)
+    assert resolution.surface.dispatch_target.command_name == "Radar Focus Target 12"
+
+
+def test_dynamic_structural_exact_still_wins_over_a_fuzzy_static_delegate() -> None:
+    # The reason the dynamic matcher exists: even when the delegate would fuzzily
+    # resolve (or abstain on) a nearby *static* command, a structural exact profile
+    # match dispatches — only an exact available F10 resolution outranks it. The live
+    # F10 surface here guarantees the delegate is actually consulted.
+    matcher = VoiceAttackDynamicCommandMatcher(
+        CommandSurfaceResolver(
+            [
+                _surface("Radar Focus Target [1..20]"),
+                _surface("Radar Focus Target"),
+                _f10_surface("FLEX NORTH"),
+            ]
+        ),
+        lambda: None,
+    )
+
+    resolution = matcher.resolve("radar focus target 12")
+
+    assert resolution.decision is CommandResolutionDecision.RESOLVED
+    assert resolution.surface is not None
+    assert isinstance(resolution.surface.dispatch_target, VoiceAttackCommand)
+    assert resolution.surface.dispatch_target.command_name == "Radar Focus Target 12"
+
+
+def test_structural_match_consults_the_delegate_exactly_once_for_f10_priority() -> None:
+    # With a live F10 surface in the catalog the F10-priority check consults the
+    # delegate once; when the delegate abstains, the structural match still dispatches.
+    delegate = _RecordingDelegate(
+        [_surface("[Set;Select] TACAN [channel] [0..9] [0..9]"), _f10_surface("FLEX NORTH")]
+    )
+    matcher = VoiceAttackDynamicCommandMatcher(delegate, lambda: None)
+
+    resolution = matcher.resolve("set TACAN channel nine six")
+
+    assert resolution.decision is CommandResolutionDecision.RESOLVED
+    assert resolution.surface is not None
+    assert resolution.surface.dispatch_target.command_name == "Set TACAN channel 9 6"
+    assert delegate.calls == ["set TACAN channel nine six"]
+
+
+def test_structural_match_skips_the_delegate_when_no_live_f10_surface_exists() -> None:
+    # No live F10 surface means the delegate cannot produce an available F10
+    # resolution: the F10-priority check never calls it (no double-resolution cost,
+    # exact pre-fix behavior for pure-VoiceAttack catalogs).
+    delegate = _RecordingDelegate(
+        [
+            _surface("[Set;Select] TACAN [channel] [0..9] [0..9]"),
+            _f10_surface("FLEX NORTH", available=False),
+        ]
+    )
+    matcher = VoiceAttackDynamicCommandMatcher(delegate, lambda: None)
+
+    resolution = matcher.resolve("set TACAN channel nine six")
+
+    assert resolution.decision is CommandResolutionDecision.RESOLVED
+    assert resolution.surface is not None
+    assert resolution.surface.dispatch_target.command_name == "Set TACAN channel 9 6"
+    assert delegate.calls == []
+
+
 def test_equal_rank_dynamic_matches_abstain_to_the_delegate() -> None:
     # Both patterns structurally match "deploy flaps full" completely, with equal rank
     # (same aircraft priority, matched tokens, and command length) but different concrete

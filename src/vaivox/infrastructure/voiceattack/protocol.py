@@ -22,9 +22,10 @@ Wire protocol (frozen):
   (:data:`MATCH_PROTOCOL_VERSION`). Unknown fields are ignored so the plugin can add
   fields without breaking older readers (forward-compatible).
 * **Best-effort** — parsing is defensive: empty data, invalid JSON, a non-object
-  payload, or a missing/non-boolean ``matched`` field all yield ``None`` ("unknown"),
-  which telemetry records without stamping vocabulary usage. The reader never raises
-  on a malformed reply.
+  payload, a missing/non-boolean ``matched`` field, or a pathologically deep-nested
+  payload (which raises ``RecursionError`` inside ``json.loads`` rather than a
+  ``JSONDecodeError``) all yield ``None`` ("unknown"), which telemetry records
+  without stamping vocabulary usage. The reader never raises on a malformed reply.
 
 This module is infrastructure (pure transport, no learning logic). It imports the
 domain :class:`~vaivox.domain.telemetry.model.MatchOutcome`, never the reverse.
@@ -96,7 +97,10 @@ def parse_match_outcome(data: bytes) -> MatchOutcome | None:
 
     try:
         payload = json.loads(text)
-    except (ValueError, json.JSONDecodeError):
+    except (ValueError, RecursionError):
+        # ``json.JSONDecodeError`` is a ``ValueError``; ``RecursionError`` covers a
+        # hostile deeply nested payload that blows the recursion limit before the
+        # decoder can classify it as malformed. Both are "unknown", never raised.
         return None
 
     if not isinstance(payload, dict):

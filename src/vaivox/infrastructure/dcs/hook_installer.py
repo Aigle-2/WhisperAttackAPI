@@ -27,13 +27,17 @@ _LOGGER = logging.getLogger(__name__)
 #: Bump when the Lua changes so :meth:`ensure_installed` replaces an older deployed block.
 #: (``ensure_installed`` also compares the full rendered content, so any Lua change
 #: redeploys even without a bump — the version documents the wire behavior in the panel.)
+#: v10 salts the session id (table address + ``os.time`` when reachable + a second, later
+#: table address) so a DCS restart can never reuse the previous process's session id — a
+#: bare-address collision would restart ``revision`` below the listener's floor and leave
+#: the stale ActionIndex map dispatchable.
 #: v9 sends a small "overflow" marker instead of a snapshot that exceeds one UDP datagram,
 #: so an oversized mission menu fails loud in VAIVOX instead of silently never arriving.
 #: v8 adds the current aircraft/module name to the live snapshot for UI filtering.
 #: v7 periodically re-sends the settled snapshot at the same menu revision so a VAIVOX
 #: process restarted after DCS can establish a fresh live handshake. v6 introduced the scan
 #: of the authoritative ``data.menuOther`` tree that VAICOM itself exports.
-_HOOK_VERSION = "v9"
+_HOOK_VERSION = "v10"
 
 #: Suffix of the one-shot backup written next to the panel before the first rewrite.
 #: Never overwritten once present, so it preserves the pristine pre-hook panel for a
@@ -96,7 +100,19 @@ local _vaivox_ok, _vaivox_err = base.pcall(function()
     end
   end
 
+  -- A bare table address can repeat across DCS restarts (heap layout reuse), which would
+  -- collide with the listener's session/revision floor and keep the PREVIOUS process's
+  -- ActionIndex map dispatchable. Salt it with wall-clock time (guarded: the sanitized
+  -- GUI environment may withhold os.time) plus a second, later table address.
   local session = base.tostring({{}})
+  local ok_salt, salt = base.pcall(function()
+    if base.os and base.os.time then return base.os.time() end
+    return nil
+  end)
+  if ok_salt and salt ~= nil then
+    session = session .. "-" .. base.tostring(salt)
+  end
+  session = session .. "-" .. base.tostring({{}})
   local revision = 0
   local entries = {{}}
   local aircraft = nil
