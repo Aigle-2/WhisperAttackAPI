@@ -50,6 +50,17 @@ _MISSION_MARKER_RE = re.compile(
     r"Mission title:\s*(?P<title>.*?),\s*Menu name:\s*(?P<menu>.*)",
     re.IGNORECASE,
 )
+# A mission title containing a newline splits its marker across log lines, which the
+# single-line pattern cannot match — without a fallback the scoper would walk back to the
+# PREVIOUS mission's marker and silently surface the prior mission's commands as current.
+# The multi-line variant is only tried at a position where the single-line match failed,
+# and only within a short bound, so spurious "Mission title:" free text (no ", Menu
+# name:" nearby) still falls through to the walk-back.
+_MISSION_MARKER_MULTILINE_RE = re.compile(
+    r"Mission title:\s*(?P<title>.*?),\s*Menu name:",
+    re.IGNORECASE | re.DOTALL,
+)
+_MULTILINE_MARKER_BOUND = 500
 _CURRENT_F10_RE = re.compile(
     r"\bSet menu F10 item:\s*(?P<identifier>Action\s+.*?),\s*"
     r"ActionIndex:\s*(?P<action_index>-?\d+),\s*Command ID:\s*(?P<command_id>-?\d+)",
@@ -476,8 +487,15 @@ def _current_mission_text(text: str) -> tuple[str, str | None, bool]:
         if marker_start < 0:
             return text, None, False
         marker = _MISSION_MARKER_RE.match(text, marker_start)
+        if marker is None:
+            # A newline inside the mission title splits the marker line: retry with the
+            # bounded multi-line pattern before walking back, so the current mission is
+            # never mis-scoped to the previous one.
+            marker = _MISSION_MARKER_MULTILINE_RE.match(
+                text, marker_start, marker_start + _MULTILINE_MARKER_BOUND
+            )
         if marker is not None:
-            latest_title = marker.group("title").strip()
+            latest_title = " ".join(marker.group("title").split())
             return text[marker_start:], latest_title, True
         end = marker_start
 

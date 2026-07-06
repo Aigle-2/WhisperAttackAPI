@@ -129,6 +129,24 @@ def test_spurious_mission_title_string_does_not_break_current_scoping() -> None:
     assert parse_f10_phrases(text) == ["CHECK IN"]
 
 
+def test_multiline_mission_title_still_scopes_to_the_current_mission() -> None:
+    # A mission title containing a newline splits its marker across two log lines. The
+    # single-line pattern cannot match it, and without the bounded multi-line fallback
+    # the scoper would walk back to the PREVIOUS mission's marker — silently surfacing
+    # the prior mission's commands as current.
+    text = "\n".join(
+        [
+            "Mission title: Old Mission, Menu name: Other",
+            "Set menu F10 item: Action OLD COMMAND, ActionIndex: 1, Command ID: 20002",
+            "Mission title: Current Mission",
+            "second line of the title, Menu name: Other",
+            "Set menu F10 item: Action CHECK IN, ActionIndex: 1, Command ID: 20003",
+        ]
+    )
+
+    assert parse_f10_phrases(text) == ["CHECK IN"]
+
+
 def test_whole_log_fallback_applies_only_when_no_wellformed_marker_exists() -> None:
     text = "\n".join(
         [

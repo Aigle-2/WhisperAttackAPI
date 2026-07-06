@@ -177,7 +177,9 @@ but never anything that does I/O (sockets, files, mic, network, UI).
     `Set menu F10 item` index before applying that live map, so a missing handshake or label
     fails closed (`Command ID` and historical indices are diagnostic only). Every incoming
     mutation invalidates the old map immediately, and `UdpVaicomF10ActionSink` resolves the
-    label from the settled map again at send time to close the resolve-to-dispatch race.
+    label from the settled map again at send time, narrowing the resolve-to-dispatch race
+    to the microsecond window between that read and `sendto` (inherent to fire-and-forget
+    UDP; not fully closed).
     F10 dispatch is fire-and-forget (no `match`); telemetry records `resolution` + typed
     `dispatch`. A dynamic VoiceAttack pattern matcher
     (`infrastructure/voiceattack/dynamic_patterns.py`) decorates the resolver for profile

@@ -572,3 +572,43 @@ def test_voiceattack_pattern_matches_concrete_search_query() -> None:
     assert voiceattack_pattern_matches(pattern, "tacan 96")
     assert voiceattack_pattern_matches(pattern, "tacan one two")
     assert not voiceattack_pattern_matches(pattern, "ground power")
+
+
+# --- pathological backtracking guard (failure memoization) --------------------------
+
+
+def test_pathologically_ambiguous_pattern_fails_fast_instead_of_backtracking() -> None:
+    # 24 optional slots sharing one choice against a repetitive utterance explores
+    # 2^24 paths without the (element, token) failure memo — user-authored .vap
+    # patterns must never be able to stall the PTT thread. With the memo this
+    # completes instantly; without it the test times out.
+    pattern = " ".join(["[alpha;]"] * 24) + " bravo"
+    matcher = VoiceAttackDynamicCommandMatcher(
+        CommandSurfaceResolver([_surface(pattern)]),
+        lambda: None,
+    )
+
+    utterance = " ".join(["alpha"] * 24) + " charlie"
+    resolution = matcher.resolve(utterance)
+
+    # The structural matcher must fall through (fast): whatever the fuzzy delegate then
+    # decides, the dispatch target must not be a structural rewrite of the pattern — a
+    # structural match would have replaced the bracketed label with concrete text.
+    if resolution.decision is CommandResolutionDecision.RESOLVED:
+        assert resolution.surface is not None
+        assert "[" in resolution.surface.dispatch_target.command_name
+
+
+def test_memoization_still_finds_the_complete_ambiguous_match() -> None:
+    # The failure memo must not break a genuine exhaustive match of the same shape.
+    pattern = " ".join(["[alpha;]"] * 24) + " bravo"
+    matcher = VoiceAttackDynamicCommandMatcher(
+        CommandSurfaceResolver([_surface(pattern)]),
+        lambda: None,
+    )
+
+    resolution = matcher.resolve(" ".join(["alpha"] * 24) + " bravo")
+
+    assert resolution.decision is CommandResolutionDecision.RESOLVED
+    assert resolution.surface is not None
+    assert resolution.surface.dispatch_target.command_name == " ".join(["alpha"] * 24) + " bravo"

@@ -186,6 +186,10 @@ class MissionMenuListener:
         self._overflow_warned: tuple[str, int] | None = None
         self._pending: _MenuSnapshot | None = None
         self._lock = threading.Lock()
+        # The diagnostic mirror is written from the receive thread (immediate commits)
+        # AND the debounce Timer thread; a dedicated lock keeps file I/O off the main
+        # state lock while preventing two writers from tearing the file.
+        self._persist_lock = threading.Lock()
         self._thread: threading.Thread | None = None
         self._socket: socket.socket | None = None
         self._commit_timer: threading.Timer | None = None
@@ -574,14 +578,20 @@ class MissionMenuListener:
             ],
             "ambiguous_labels": list(snapshot.ambiguous_labels),
         }
-        try:
-            self._persist_path.write_text(json.dumps(record), encoding="utf-8")
-        except OSError as error:
-            _LOGGER.debug(
-                "Could not persist F10 menu diagnostics to %s: %s",
-                self._persist_path,
-                error,
-            )
+        payload = json.dumps(record)
+        with self._persist_lock:
+            try:
+                # Temp + replace so a concurrent reader (or a crash mid-write) never
+                # sees a torn mirror; the file stays diagnostic-only either way.
+                temp_path = self._persist_path.with_suffix(".tmp")
+                temp_path.write_text(payload, encoding="utf-8")
+                temp_path.replace(self._persist_path)
+            except OSError as error:
+                _LOGGER.debug(
+                    "Could not persist F10 menu diagnostics to %s: %s",
+                    self._persist_path,
+                    error,
+                )
 
 
 def menu_file_path(data_dir: str) -> Path:

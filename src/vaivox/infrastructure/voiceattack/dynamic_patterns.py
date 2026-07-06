@@ -475,8 +475,28 @@ def _ordered_match(
     every digit — zero-padding only, never a nonzero default digit.
     """
     numeric_runs = _numeric_runs(elements)
+    # Failure memo: whether a (element, token) state can complete depends only on those
+    # two indices (the accumulated output never influences matching decisions), so a state
+    # that failed once fails always. Without this, a profile pattern with many optional
+    # slots sharing choices backtracks exponentially against a repetitive utterance —
+    # user-authored .vap content must not be able to stall the PTT thread.
+    failed: set[tuple[int, int]] = set()
 
     def step(
+        element_index: int,
+        token_index: int,
+        output: tuple[str, ...],
+        matched: int,
+    ) -> tuple[str, int] | None:
+        key = (element_index, token_index)
+        if key in failed:
+            return None
+        result = _explore(element_index, token_index, output, matched)
+        if result is None:
+            failed.add(key)
+        return result
+
+    def _explore(
         element_index: int,
         token_index: int,
         output: tuple[str, ...],

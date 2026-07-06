@@ -208,6 +208,16 @@ class CommandSurfaceResolver:
         remainder = _callsign_remainder(query)
         if remainder is None or len(remainder) < 2:
             return None
+        whole = " ".join(remainder)
+        if any(
+            isinstance(candidate.dispatch_target, VaicomF10Action)
+            and _normalize(candidate.label) == whole
+            for candidate in self._surfaces
+        ):
+            # The full remainder IS a live F10 label (e.g. a mission exposing both
+            # "CHAOS" and "CHAOS 2"): the anchored grammar resolves it exactly, so the
+            # combined-callsign rejection must not shadow it.
+            return None
         for split in range(1, len(remainder)):
             name = " ".join(remainder[:split])
             digits = remainder[split:]

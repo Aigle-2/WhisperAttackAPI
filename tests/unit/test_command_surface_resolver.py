@@ -228,6 +228,20 @@ def test_combined_callsign_is_terminally_rejected(query: str) -> None:
     assert resolution.reason_code == "combined_callsign_unsupported"
 
 
+def test_combined_callsign_rejection_does_not_shadow_an_exact_live_label() -> None:
+    # A mission exposing both "Chaos" and "Chaos 2" as live labels: the utterance
+    # "Set call sign Chaos 2" names the second label exactly, so the anchored grammar
+    # must win over the name+digits rejection (which would otherwise split it into
+    # name="Chaos", digits=["2"] and terminally reject).
+    resolver = CommandSurfaceResolver([_f10("Chaos"), _f10("Chaos 2")])
+
+    resolution = resolver.resolve("Set call sign Chaos 2")
+
+    assert resolution.decision is CommandResolutionDecision.RESOLVED
+    assert resolution.surface is not None
+    assert resolution.surface.label == "Chaos 2"
+
+
 def test_anchored_callsign_phrase_abstains_on_duplicate_live_labels() -> None:
     resolver = CommandSurfaceResolver(
         [_f10("Chaos", "Action Chaos A"), _f10("Chaos", "Action Chaos B")]
