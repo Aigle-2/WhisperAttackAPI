@@ -157,6 +157,12 @@ convention = "google"
 # ---------------------------------------------------------------------------
 [tool.mypy]
 python_version = "3.12"
+# VAIVOX is a Windows-only app (VoiceAttack 2 + DCS). Pin the analysis platform so the
+# strict gate resolves `winreg` (registry-based DCS/Steam discovery, guarded by
+# try/except ImportError for graceful degradation) identically on the Linux CI runner and
+# on a Windows dev box — otherwise mypy analyses as `linux` in CI and flags winreg as an
+# attributeless module.
+platform = "win32"
 strict = true
 files = ["src/vaivox"]
 mypy_path = ["src"]
