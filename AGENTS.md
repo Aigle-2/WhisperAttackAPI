@@ -91,12 +91,19 @@ but never anything that does I/O (sockets, files, mic, network, UI).
     (`infrastructure/vocabulary/vaicom_generator_core.py`, wrapped by
     `vaicom_generator.py`) and the UI "Refresh" button exists (see Phase 4).
     *Deferred:* live keyterm reload (STT loads keyterms at startup).
-  - **Reload model** (ADR-0009) ✅ phrase index: an idle-gated atomic swap — the generic
-    `IdleGatedSwap[T]` + `ReloadablePhraseSnapper` (`infrastructure/reload/`) swap a
-    regenerated phrase index in **only when not recording** (never mid-utterance), behind
-    the new `application.ports.PhraseMatcher` port, reporting "Vocabulary refreshed: N
-    phrases"; exposed on `WiredApp.phrase_snapper` for a reload trigger. The eval stays on
-    a frozen `PhraseSnapper` (no leak). A vocabulary swap is no longer needed: the pipeline
+  - **Reload model** (ADR-0009) ✅ matching pair: an idle-gated atomic swap — the generic
+    `IdleGatedSwap[T]` + `ReloadableMatching` (`infrastructure/reload/matching.py`) swap
+    the regenerated **(phrase index, command-surface catalog) pair as one generation**,
+    behind the `application.ports.PhraseMatcher` + `CommandSurfaceMatcher` ports,
+    reporting "Vocabulary refreshed: N phrases"; exposed on `WiredApp.phrase_snapper` for
+    a reload trigger. The idle gate covers the **whole utterance**: not recording *and* no
+    utterance in flight (`application/utterance_activity.py`, marked by
+    `StopAndReconcile`/`SimulateUtterance` around the stop → transcribe → reconcile →
+    route window), so a swap can never land between the resolve and snap of one utterance.
+    `reload`/`rebuild_current` share a state lock, so a settings-save rebuild racing a
+    vocabulary reload can never resurrect the pre-reload vocabulary; concurrency tests
+    (`tests/unit/test_reload_concurrency.py`) pin the gate, the pair atomicity, and that
+    race. The eval stays on a frozen `PhraseSnapper` (no leak). A vocabulary swap is no longer needed: the pipeline
     reads word-mappings/fuzzy **live** from `VocabularyRepository`
     (`RepositoryReconciliationVocabulary`, projected at read time), so repository writes are
     visible on the next utterance. *Deferred:* the LRU pass and the file-watch.

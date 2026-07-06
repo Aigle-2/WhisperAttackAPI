@@ -4,12 +4,13 @@ from __future__ import annotations
 
 import pytest
 
+from vaivox.application.utterance_activity import UtteranceActivity
 from vaivox.composition import (
     _core_command_entries,
     _merge_phrase_indexes,
     _mission_keyterms_from_phrases,
     _voiceattack_surfaces,
-    build_phrase_snapper,
+    build_matching,
     resolve_snap_thresholds,
     resolve_voiceattack_read_timeout,
 )
@@ -54,7 +55,7 @@ def test_snap_threshold_setting_can_be_changed_and_reapplied(tmp_path) -> None:
     )
     (data_dir / PHRASE_INDEX_FILE).write_text("Remove the Wheelchocks\n", encoding="utf-8")
     config = VaivoxConfiguration(str(app_dir), str(data_dir))
-    snapper = build_phrase_snapper(config, FakeRecorder(), FakeReporter())
+    snapper = build_matching(config, FakeRecorder(), UtteranceActivity(), FakeReporter())
     command = "Chief remove the wheel chocks"
 
     assert snapper.snap(command).decision is SnapDecision.ABSTAINED
@@ -112,7 +113,7 @@ def test_inverted_snap_band_falls_back_on_hot_reload(tmp_path) -> None:
     (data_dir / PHRASE_INDEX_FILE).write_text("Remove the Wheelchocks\n", encoding="utf-8")
     config = VaivoxConfiguration(str(app_dir), str(data_dir))
     reporter = FakeReporter()
-    snapper = build_phrase_snapper(config, FakeRecorder(), reporter)
+    snapper = build_matching(config, FakeRecorder(), UtteranceActivity(), reporter)
     command = "Chief remove the wheel chocks"
 
     assert snapper.snap(command).decision is SnapDecision.SNAPPED

@@ -41,6 +41,7 @@ from vaivox.application.refresh_vocabulary import (
     ReloadVocabulary,
 )
 from vaivox.application.shutdown import Shutdown
+from vaivox.application.utterance_activity import UtteranceActivity
 from vaivox.application.vocabulary_commands import AddWordMapping
 from vaivox.domain.commands.model import CommandSurface, MissionMenuEntry, VoiceAttackCommand
 from vaivox.domain.commands.resolver import CommandSurfaceResolver
@@ -61,10 +62,7 @@ from vaivox.infrastructure.dcs.hook_installer import (
 from vaivox.infrastructure.dcs.menu_listener import MissionMenuListener, menu_file_path
 from vaivox.infrastructure.inbound.control_server import ControlSocketServer
 from vaivox.infrastructure.kneeboard.sink import KneeboardSink
-from vaivox.infrastructure.reload.command_surface_resolver import (
-    ReloadableCommandSurfaceResolver,
-)
-from vaivox.infrastructure.reload.phrase_snapper import ReloadablePhraseSnapper
+from vaivox.infrastructure.reload.matching import MatchingGeneration, ReloadableMatching
 from vaivox.infrastructure.stt.factory import create_stt_backend
 from vaivox.infrastructure.stt.keyterms import SttKeyterms
 from vaivox.infrastructure.system_clock import SystemClock
@@ -107,9 +105,10 @@ class WiredApp:
 
     Attributes:
         control_server: The inbound control socket server, ready to ``run()``.
-        phrase_snapper: The idle-hot-reloadable phrase snapper (ADR-0009). Held so a
-            later trigger (background generation, the reload API action) can call
-            ``reload(...)`` to swap in a regenerated index without a restart.
+        phrase_snapper: The idle-hot-reloadable matching pair — phrase snapper + command
+            surface resolver, swapped as one generation (ADR-0009). Held so a later
+            trigger (background generation, the reload API action, a settings save via
+            ``rebuild_current()``) can swap in a regenerated index without a restart.
         refresh_vocabulary: The VAICOM vocabulary refresh use case (ADR-0005). The entry
             point runs it on a background thread at startup; a UI action can run it with
             ``force=True``. It hot-applies the regenerated phrase index via
@@ -133,7 +132,7 @@ class WiredApp:
     """
 
     control_server: ControlSocketServer
-    phrase_snapper: ReloadablePhraseSnapper
+    phrase_snapper: ReloadableMatching
     refresh_vocabulary: RefreshVocabulary
     refresh_mission_vocabulary: RefreshMissionVocabulary
     reconciliation_vocabulary: RepositoryReconciliationVocabulary
@@ -261,8 +260,11 @@ def build(
     command_dispatcher = TypedCommandDispatcher(command_sink, vaicom_f10_sink)
     kneeboard_sink = KneeboardSink(config.get_text_line_length, reporter)
     telemetry = build_telemetry_sink(config)
-    snapper = build_phrase_snapper(config, recorder, reporter)
-    surface_resolver = build_command_surface_resolver(config, get_current_aircraft)
+    # The ADR-0009 idle gate: a hot vocabulary swap is deferred while recording OR while
+    # an utterance is being transcribed/reconciled/routed (the recorder flag alone clears
+    # too early — StopAndReconcile stops the recorder before the matching state is read).
+    activity = UtteranceActivity()
+    matching = build_matching(config, recorder, activity, reporter, get_current_aircraft)
     add_word_mapping = AddWordMapping(vocabulary_repository, clock)
     # The vocabulary learning loop (ADR-0006): on a confirmed not-matched / snap-abstained
     # VoiceAttack dispatch, derive a learned mapping proposal. Reuses the same repository +
@@ -286,10 +288,11 @@ def build(
         reporter,
         clock,
         telemetry,
-        surface_resolver,
-        snapper,
+        matching,
+        matching,
         vocabulary_repository,
         learn_from_outcome,
+        activity,
     )
     shutdown = Shutdown(request_shutdown, reporter)
 
@@ -314,20 +317,21 @@ def build(
 
     def apply_phrase_index() -> int:
         # Serialized: reachable concurrently from the startup refresh thread, the UI
-        # Refresh button, the mission-poll thread, and the API action handlers. Without
-        # the lock, two interleaved appliers could leave the snapper and the surface
-        # resolver on different vocabulary generations until the next refresh.
+        # Refresh button, the mission-poll thread, and the API action handlers. The pair
+        # itself swaps atomically inside ``matching.reload``; this outer lock additionally
+        # covers the disk reads + merge, so a slow applier that read older files can never
+        # stage its stale generation over a newer one (latest-staged wins in the swap).
         with apply_phrase_index_lock:
             base_phrases = load_phrase_index(config.app_data_location)
             phrases = _merge_phrase_indexes(base_phrases, get_mission_phrases())
-            snapper.reload(phrases)
-            surface_resolver.reload(
+            matching.reload(
+                phrases,
                 _merge_command_surfaces(
                     _voiceattack_surfaces(
                         load_command_catalog(config.app_data_location, base_phrases)
                     ),
                     get_mission_surfaces(),
-                )
+                ),
             )
             return len(phrases)
 
@@ -344,7 +348,7 @@ def build(
         # overlay; subtract the overlay so the "Core" tab shows only permanent commands.
         mission_keys = {phrase.strip().lower() for phrase in get_mission_phrases()}
         return tuple(
-            phrase for phrase in snapper.phrase_index if phrase.strip().lower() not in mission_keys
+            phrase for phrase in matching.phrase_index if phrase.strip().lower() not in mission_keys
         )
 
     def get_core_command_entries() -> tuple[CommandCatalogEntry, ...]:
@@ -379,7 +383,7 @@ def build(
         telemetry_reader = JsonlTelemetryReader(config.app_data_location)
         api_server = IntrospectionServer(
             DescribeStatus(recorder, config),
-            DryRunReconcile(reconciliation_vocabulary, surface_resolver),
+            DryRunReconcile(reconciliation_vocabulary, matching),
             ListRecentReconciliations(telemetry_reader),
             ComputeMetrics(telemetry_reader),
             DescribeVocabulary(vocabulary_repository),
@@ -387,8 +391,8 @@ def build(
             ReloadVocabulary(apply_phrase_index, reporter),
             SimulateUtterance(
                 reconciliation_vocabulary,
-                surface_resolver,
-                snapper,
+                matching,
+                matching,
                 command_dispatcher,
                 kneeboard_sink,
                 telemetry,
@@ -396,6 +400,7 @@ def build(
                 vocabulary_repository,
                 clock,
                 learn_from_outcome,
+                activity,
             ),
             host=config.get_api_host(),
             port=config.get_api_port(),
@@ -406,7 +411,7 @@ def build(
 
     return WiredApp(
         control_server=control_server,
-        phrase_snapper=snapper,
+        phrase_snapper=matching,
         refresh_vocabulary=refresh_vocabulary,
         refresh_mission_vocabulary=refresh_mission_vocabulary,
         reconciliation_vocabulary=reconciliation_vocabulary,
@@ -611,35 +616,44 @@ def resolve_snap_thresholds(
     return high, low, margin
 
 
-def build_phrase_snapper(
+def build_matching(
     config: VaivoxConfiguration,
     recorder: AudioRecorder,
+    activity: UtteranceActivity,
     reporter: StatusReporter,
-) -> ReloadablePhraseSnapper:
-    """Build the idle-hot-reloadable phrase snapper from the generated index (ADR-0011/0009).
+    get_current_aircraft: Callable[[], str | None] = lambda: None,
+) -> ReloadableMatching:
+    """Build the idle-hot-reloadable matching pair from the generated index (ADR-0009/0011/0012).
 
-    The phrase index is read once here for the initial snapper. It is **not** shipped
-    (ADR-0005): until the generator writes ``phrase_index.txt`` into the per-user data
-    directory the loader returns an empty list, which makes the snapper a no-op (every
-    command is sent raw) so behaviour parity is preserved on a fresh install.
+    The phrase index and command catalog are read once here for the initial generation.
+    Neither is shipped (ADR-0005): until the generator writes them into the per-user data
+    directory the loaders return empty, which makes the snapper a no-op (every command is
+    sent raw) and the resolver surface-less, so behaviour parity is preserved on a fresh
+    install.
 
-    The snapper is wrapped in a :class:`~vaivox.infrastructure.reload.phrase_snapper.\
-ReloadablePhraseSnapper` so a regenerated index can be swapped in at idle without a
-    restart (ADR-0009): the swap is gated on the recorder being idle (never mid-utterance)
-    and surfaces a "vocabulary refreshed" status line. The reload is dormant until a
-    trigger calls ``reload(...)`` (background generation / the reload API action); in this
-    session it behaves exactly like the frozen snapper it wraps.
+    The pair is held in a :class:`~vaivox.infrastructure.reload.matching.ReloadableMatching`
+    so a regenerated vocabulary swaps in **as one generation** at idle without a restart
+    (ADR-0009). The idle gate covers the whole utterance — not recording *and* no utterance
+    being transcribed/reconciled/routed (``activity``) — so matching state never changes
+    between the resolve and snap of one utterance. The reload is dormant until a trigger
+    calls ``reload(...)`` (background generation / the reload API action); in this session
+    it behaves exactly like the frozen pair it wraps.
 
     Args:
         config: The effective application configuration (for the data-dir location).
-        recorder: The audio recorder, read for the idle gate (``not is_recording``).
-        reporter: The status reporter, signalled when an index actually swaps in.
+        recorder: The audio recorder, read for the idle gate.
+        activity: The utterance-in-flight tracker shared with the routing use cases.
+        reporter: The status reporter, signalled when a generation actually swaps in and
+            when an invalid snap band reverts to defaults (loud on every rebuild).
+        get_current_aircraft: Live current-aircraft lookup for pattern scoping (ADR-0012).
 
     Returns:
-        A :class:`~vaivox.infrastructure.reload.phrase_snapper.ReloadablePhraseSnapper`
-        over the generated phrase index, with the snap thresholds resolved from settings.
+        A :class:`~vaivox.infrastructure.reload.matching.ReloadableMatching` over the
+        generated phrase index + command catalog, with the snap thresholds resolved from
+        settings.
     """
     phrases = load_phrase_index(config.app_data_location)
+    entries = load_command_catalog(config.app_data_location, phrases)
     if phrases:
         _LOGGER.info("Loaded %d phrase-index entries for the snapper.", len(phrases))
     else:
@@ -647,40 +661,31 @@ ReloadablePhraseSnapper` so a regenerated index can be swapped in at idle withou
 
     # The three conservative snap thresholds (ADR-0011) are overridable in settings.cfg —
     # tune against the eval / telemetry without a code change. Defaults are the
-    # eval-calibrated constants. The same builder seeds the initial snapper and every
-    # hot-reload, so a regenerated index keeps the configured calibration (ADR-0009).
-    def build(index: Sequence[str]) -> PhraseSnapper:
+    # eval-calibrated constants. The same builder seeds the initial generation and every
+    # hot-reload/rebuild, resolving the thresholds ONCE per generation so the snapper and
+    # the resolver can never be calibrated differently (and an inverted band warns loudly
+    # on every rebuild, not just the snapper path).
+    def build(index: Sequence[str], surfaces: Sequence[CommandSurface]) -> MatchingGeneration:
         high, low, margin = resolve_snap_thresholds(config, reporter)
-        return PhraseSnapper(index, high=high, low=low, margin=margin)
+        return MatchingGeneration(
+            snapper=PhraseSnapper(index, high=high, low=low, margin=margin),
+            resolver=VoiceAttackDynamicCommandMatcher(
+                CommandSurfaceResolver(surfaces, high=high, low=low, margin=margin),
+                get_current_aircraft,
+            ),
+        )
 
     def announce_reload(count: int) -> None:
         _LOGGER.info("Phrase index hot-reloaded: %d phrases.", count)
         reporter.report(f"Vocabulary refreshed: {count} phrases", StatusLevel.SUCCESS)
 
-    return ReloadablePhraseSnapper(
-        build(phrases),
-        is_idle=lambda: not recorder.is_recording,
-        on_reload=announce_reload,
+    return ReloadableMatching(
+        phrases,
+        _voiceattack_surfaces(entries),
         build=build,
+        is_idle=lambda: not (recorder.is_recording or activity.active),
+        on_reload=announce_reload,
     )
-
-
-def build_command_surface_resolver(
-    config: VaivoxConfiguration,
-    get_current_aircraft: Callable[[], str | None] = lambda: None,
-) -> ReloadableCommandSurfaceResolver:
-    """Build the hot-reloadable command-surface resolver from the generated index."""
-    phrases = load_phrase_index(config.app_data_location)
-    entries = load_command_catalog(config.app_data_location, phrases)
-
-    def build(index: Sequence[CommandSurface]) -> VoiceAttackDynamicCommandMatcher:
-        high, low, margin = resolve_snap_thresholds(config)
-        return VoiceAttackDynamicCommandMatcher(
-            CommandSurfaceResolver(index, high=high, low=low, margin=margin),
-            get_current_aircraft,
-        )
-
-    return ReloadableCommandSurfaceResolver(_voiceattack_surfaces(entries), build=build)
 
 
 def load_speech_to_text(

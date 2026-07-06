@@ -179,7 +179,7 @@ class PhraseMatcher(Protocol):
     The use case calls :meth:`snap` once per VoiceAttack-bound utterance. The domain
     :class:`~vaivox.domain.reconciliation.snapper.PhraseSnapper` satisfies this directly
     (a frozen index); the infrastructure reloadable adapter
-    (:class:`~vaivox.infrastructure.reload.phrase_snapper.ReloadablePhraseSnapper`)
+    (:class:`~vaivox.infrastructure.reload.matching.ReloadableMatching`)
     satisfies it too, swapping a regenerated index in at idle (ADR-0009) behind the same
     method — so the application never knows whether the index is frozen or hot-reloadable.
     """

@@ -1,21 +1,69 @@
-"""Unit tests for the idle-gated swap primitive and the reloadable phrase snapper.
+"""Unit tests for the idle-gated swap primitive and the reloadable matching pair.
 
 Covers the ADR-0009 contract: a staged value swaps in only at an idle checkpoint (now if
 idle, else deferred to the next read), the latest staged value wins, an already-captured
 reference is unaffected by a later swap, and the observer fires once per applied swap. The
-``ReloadablePhraseSnapper`` layer adds: it satisfies the ``PhraseMatcher`` port, delegates
-``snap`` to the live index, and reports the new phrase count when an index swaps in.
+``ReloadableMatching`` layer adds: it satisfies the ``PhraseMatcher`` and
+``CommandSurfaceMatcher`` ports, delegates ``snap``/``resolve`` to the live generation
+(the snapper/resolver pair always swaps as one unit), and reports the new phrase count
+when a generation swaps in.
 """
 
 from __future__ import annotations
 
-from vaivox.application.ports import PhraseMatcher
+from collections.abc import Sequence
+
+from vaivox.application.ports import CommandSurfaceMatcher, PhraseMatcher
+from vaivox.domain.commands.model import (
+    CommandResolution,
+    CommandResolutionDecision,
+    CommandSurface,
+    VoiceAttackCommand,
+)
 from vaivox.domain.reconciliation.snapper import PhraseSnapper, SnapDecision
 from vaivox.infrastructure.reload.idle_gated import IdleGatedSwap
-from vaivox.infrastructure.reload.phrase_snapper import ReloadablePhraseSnapper
+from vaivox.infrastructure.reload.matching import MatchingGeneration, ReloadableMatching
 
 INDEX = ["Texaco request rejoin", "Overlord bogey dope"]
 OTHER_INDEX = ["Colt request startup", "Springfield request startup"]
+
+
+class FakeResolver:
+    """Minimal frozen resolver snapshot: raw for everything, remembers its surfaces."""
+
+    def __init__(self, surfaces: Sequence[CommandSurface] = ()) -> None:
+        self.surfaces = tuple(surfaces)
+
+    def resolve(self, text: str) -> CommandResolution:
+        return CommandResolution(CommandResolutionDecision.RAW)
+
+
+def _surface(label: str) -> CommandSurface:
+    return CommandSurface(
+        id=f"voiceattack:{label.casefold().replace(' ', '-')}",
+        label=label,
+        aliases=(),
+        source="voiceattack",
+        scope="global",
+        dispatch_target=VoiceAttackCommand(label),
+    )
+
+
+def _default_build(
+    phrases: Sequence[str], surfaces: Sequence[CommandSurface]
+) -> MatchingGeneration:
+    return MatchingGeneration(snapper=PhraseSnapper(phrases), resolver=FakeResolver(surfaces))
+
+
+def _matching(
+    phrases: Sequence[str] = INDEX,
+    *,
+    is_idle=lambda: True,
+    on_reload=None,
+    build=_default_build,
+    surfaces: Sequence[CommandSurface] = (),
+) -> ReloadableMatching:
+    return ReloadableMatching(phrases, surfaces, build=build, is_idle=is_idle, on_reload=on_reload)
 
 
 # --- IdleGatedSwap -----------------------------------------------------------------
@@ -90,68 +138,65 @@ def test_swap_can_apply_without_announcing() -> None:
     assert seen == []
 
 
-# --- ReloadablePhraseSnapper -------------------------------------------------------
+# --- ReloadableMatching ------------------------------------------------------------
 
 
-def test_reloadable_snapper_satisfies_the_phrase_matcher_port() -> None:
-    snapper = ReloadablePhraseSnapper(PhraseSnapper(INDEX), is_idle=lambda: True)
+def test_reloadable_matching_satisfies_both_matcher_ports() -> None:
+    matching = _matching()
 
-    assert isinstance(snapper, PhraseMatcher)
+    assert isinstance(matching, PhraseMatcher)
+    assert isinstance(matching, CommandSurfaceMatcher)
     assert isinstance(PhraseSnapper(INDEX), PhraseMatcher)  # the frozen domain one too
 
 
 def test_snap_delegates_to_the_live_index() -> None:
-    snapper = ReloadablePhraseSnapper(PhraseSnapper(INDEX), is_idle=lambda: True)
+    matching = _matching()
 
-    result = snapper.snap("texaco request rejoin")
+    result = matching.snap("texaco request rejoin")
 
     assert result.decision is SnapDecision.SNAPPED
     assert result.text == "Texaco request rejoin"
 
 
-def test_reload_while_idle_swaps_the_index_and_reports_the_count() -> None:
+def test_reload_while_idle_swaps_the_generation_and_reports_the_count() -> None:
     counts: list[int] = []
-    snapper = ReloadablePhraseSnapper(
-        PhraseSnapper(INDEX), is_idle=lambda: True, on_reload=counts.append
-    )
+    matching = _matching(on_reload=counts.append)
 
-    applied = snapper.reload(OTHER_INDEX)
+    applied = matching.reload(OTHER_INDEX, [_surface("Colt request startup")])
 
     assert applied is True
     assert counts == [len(OTHER_INDEX)]
-    # The new index is live: a phrase from it now snaps, one from the old index does not.
-    assert snapper.snap("colt request startup").decision is SnapDecision.SNAPPED
-    assert snapper.phrase_index == tuple(OTHER_INDEX)
+    # The new generation is live: a phrase from it now snaps, and the resolver carries
+    # the new surfaces — both sides of the pair swapped together.
+    assert matching.snap("colt request startup").decision is SnapDecision.SNAPPED
+    assert matching.phrase_index == tuple(OTHER_INDEX)
+    assert [surface.label for surface in matching.surfaces] == ["Colt request startup"]
 
 
 def test_reload_while_recording_is_deferred_until_idle() -> None:
     recording = {"v": True}
     counts: list[int] = []
-    snapper = ReloadablePhraseSnapper(
-        PhraseSnapper(INDEX),
-        is_idle=lambda: not recording["v"],
-        on_reload=counts.append,
-    )
+    matching = _matching(is_idle=lambda: not recording["v"], on_reload=counts.append)
 
-    applied = snapper.reload(OTHER_INDEX)
+    applied = matching.reload(OTHER_INDEX, ())
 
     assert applied is False  # never swap mid-utterance
     assert counts == []
     # Still the old index while recording.
-    assert snapper.snap("texaco request rejoin").decision is SnapDecision.SNAPPED
-    assert snapper.snap("colt request startup").decision is not SnapDecision.SNAPPED
+    assert matching.snap("texaco request rejoin").decision is SnapDecision.SNAPPED
+    assert matching.snap("colt request startup").decision is not SnapDecision.SNAPPED
 
-    recording["v"] = False  # idle: the next snap applies the staged index
-    assert snapper.snap("colt request startup").decision is SnapDecision.SNAPPED
+    recording["v"] = False  # idle: the next snap applies the staged generation
+    assert matching.snap("colt request startup").decision is SnapDecision.SNAPPED
     assert counts == [len(OTHER_INDEX)]
 
 
 def test_reload_to_an_empty_index_makes_the_snapper_a_no_op() -> None:
-    snapper = ReloadablePhraseSnapper(PhraseSnapper(INDEX), is_idle=lambda: True)
+    matching = _matching()
 
-    snapper.reload([])
+    matching.reload([], ())
 
-    result = snapper.snap("texaco request rejoin")
+    result = matching.snap("texaco request rejoin")
     assert result.decision is SnapDecision.RAW
     assert result.text == "texaco request rejoin"
 
@@ -162,12 +207,15 @@ def test_reload_uses_the_injected_builder_so_settings_thresholds_persist() -> No
     # index keeps the configured calibration.
     seen: list[tuple[str, ...]] = []
 
-    def build(phrases: list[str]) -> PhraseSnapper:
+    def build(phrases: Sequence[str], surfaces: Sequence[CommandSurface]) -> MatchingGeneration:
         seen.append(tuple(phrases))
-        return PhraseSnapper(phrases, high=50.0, low=10.0, margin=5.0)
+        return MatchingGeneration(
+            snapper=PhraseSnapper(phrases, high=50.0, low=10.0, margin=5.0),
+            resolver=FakeResolver(surfaces),
+        )
 
-    snapper = ReloadablePhraseSnapper(build([]), is_idle=lambda: True, build=build)
-    applied = snapper.reload(["overlord bogey dope"])
+    matching = _matching([], build=build)
+    applied = matching.reload(["overlord bogey dope"], ())
 
     assert applied is True
     assert seen == [(), ("overlord bogey dope",)]  # initial + reload both via the injection
@@ -177,22 +225,34 @@ def test_rebuild_current_applies_changed_settings_without_reload_notice() -> Non
     counts: list[int] = []
     threshold = {"high": 90.0}
 
-    def build(phrases: list[str] | tuple[str, ...]) -> PhraseSnapper:
-        return PhraseSnapper(phrases, high=threshold["high"], low=60.0, margin=15.0)
+    def build(phrases: Sequence[str], surfaces: Sequence[CommandSurface]) -> MatchingGeneration:
+        return MatchingGeneration(
+            snapper=PhraseSnapper(phrases, high=threshold["high"], low=60.0, margin=15.0),
+            resolver=FakeResolver(surfaces),
+        )
 
-    snapper = ReloadablePhraseSnapper(
-        build(["Remove the Wheelchocks"]),
-        is_idle=lambda: True,
-        on_reload=counts.append,
-        build=build,
-    )
+    matching = _matching(["Remove the Wheelchocks"], on_reload=counts.append, build=build)
     command = "Chief remove the wheel chocks"
 
-    assert snapper.snap(command).decision is SnapDecision.ABSTAINED
+    assert matching.snap(command).decision is SnapDecision.ABSTAINED
 
     threshold["high"] = 88.0
-    applied = snapper.rebuild_current()
+    applied = matching.rebuild_current()
 
     assert applied is True
     assert counts == []
-    assert snapper.snap(command).decision is SnapDecision.SNAPPED
+    assert matching.snap(command).decision is SnapDecision.SNAPPED
+
+
+def test_rebuild_current_rebuilds_from_the_latest_reloaded_inputs() -> None:
+    # A settings-save rebuild must never resurrect the inputs a racing reload replaced:
+    # rebuild_current reads the stored (phrases, surfaces) under the same lock reload
+    # writes them, so the rebuilt generation always reflects the newest vocabulary.
+    matching = _matching()
+    matching.reload(OTHER_INDEX, [_surface("Colt request startup")])
+
+    applied = matching.rebuild_current()
+
+    assert applied is True
+    assert matching.phrase_index == tuple(OTHER_INDEX)
+    assert [surface.label for surface in matching.surfaces] == ["Colt request startup"]

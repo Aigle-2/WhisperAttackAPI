@@ -25,6 +25,7 @@ from vaivox.application.ports import (
     TelemetrySink,
     VocabularyRepository,
 )
+from vaivox.application.utterance_activity import UtteranceActivity
 from vaivox.domain.commands.model import (
     CommandResolution,
     CommandResolutionDecision,
@@ -101,6 +102,7 @@ class StopAndReconcile:
         snapper: PhraseMatcher,
         repository: VocabularyRepository,
         learn_from_outcome: LearnFromOutcome | None = None,
+        activity: UtteranceActivity | None = None,
     ) -> None:
         """Wire the ports the stop-and-reconcile flow depends on.
 
@@ -125,6 +127,11 @@ class StopAndReconcile:
                 disable learning. When wired, a confirmed not-matched / snap-abstained
                 VoiceAttack dispatch derives a learned mapping proposal (propose-only by
                 default). Best-effort and never fatal to dispatch.
+            activity: The utterance-in-flight tracker the ADR-0009 idle gate reads.
+                Marked for the whole stop → transcribe → reconcile → route window (the
+                recorder's own flag only covers capture), so a hot vocabulary swap can
+                never change matching state mid-utterance. ``None`` creates a private
+                tracker (the window is still exception-safe, just observed by nothing).
         """
         self._recorder = recorder
         self._stt = speech_to_text
@@ -138,6 +145,7 @@ class StopAndReconcile:
         self._snapper = snapper
         self._repository = repository
         self._learn_from_outcome = learn_from_outcome
+        self._activity = activity if activity is not None else UtteranceActivity()
 
     def execute(self) -> None:
         """Stop the current recording and route the reconciled command, if any."""
@@ -150,18 +158,21 @@ class StopAndReconcile:
         _LOGGER.info("Stopping recording...")
         self._reporter.report("Stopped recording", StatusLevel.DETAIL)
 
-        audio_path = self._recorder.stop()
-        if audio_path is None:
-            self._reporter.report("Audio file not found!", StatusLevel.ERROR)
-            return
+        # The in-flight window opens BEFORE recorder.stop() clears is_recording, so the
+        # ADR-0009 idle gate never sees a gap between capture and routing.
+        with self._activity.track():
+            audio_path = self._recorder.stop()
+            if audio_path is None:
+                self._reporter.report("Audio file not found!", StatusLevel.ERROR)
+                return
 
-        result = self._transcribe_and_reconcile(audio_path)
-        if result is None or not result.command_text:
-            _LOGGER.info("No transcription result.")
-            self._reporter.report("No transcription result", StatusLevel.DETAIL)
-            return
+            result = self._transcribe_and_reconcile(audio_path)
+            if result is None or not result.command_text:
+                _LOGGER.info("No transcription result.")
+                self._reporter.report("No transcription result", StatusLevel.DETAIL)
+                return
 
-        self._route(result)
+            self._route(result)
 
     def _transcribe_and_reconcile(self, audio_path: str) -> ReconciliationResult | None:
         """Transcribe and reconcile, returning ``None`` on blank audio or failure."""
@@ -399,6 +410,7 @@ class SimulateUtterance:
         repository: VocabularyRepository,
         clock: Clock,
         learn_from_outcome: LearnFromOutcome | None = None,
+        activity: UtteranceActivity | None = None,
     ) -> None:
         """Wire the ports the simulate action routes through (mirrors the PTT flow).
 
@@ -415,6 +427,9 @@ class SimulateUtterance:
             learn_from_outcome: The vocabulary learning use case (ADR-0006), or ``None`` to
                 disable learning. Routed through the shared ``route_command`` so simulate
                 learns identically to the PTT flow (VoiceAttack branch only).
+            activity: The utterance-in-flight tracker the ADR-0009 idle gate reads —
+                shared with the PTT flow, so a simulate dispatch also holds the matching
+                state stable while it routes. ``None`` creates a private tracker.
         """
         self._vocabulary = vocabulary
         self._surface_matcher = surface_matcher
@@ -426,6 +441,7 @@ class SimulateUtterance:
         self._repository = repository
         self._clock = clock
         self._learn_from_outcome = learn_from_outcome
+        self._activity = activity if activity is not None else UtteranceActivity()
 
     def execute(self, text: str) -> RouteOutcome:
         """Reconcile ``text`` and dispatch it for real, returning the route outcome.
@@ -436,26 +452,27 @@ class SimulateUtterance:
         Returns:
             The :class:`RouteOutcome` for the dispatched command.
         """
-        result = reconcile(
-            text,
-            self._vocabulary.get_word_mappings(),
-            self._vocabulary.get_fuzzy_words(),
-            PHONETIC_ALPHABET,
-            _FUZZY_THRESHOLD,
-            _FUZZY_THRESHOLD,
-        )
-        outcome = route_command(
-            result,
-            surface_matcher=self._surface_matcher,
-            snapper=self._snapper,
-            command_dispatcher=self._command_dispatcher,
-            kneeboard_sink=self._kneeboard_sink,
-            telemetry=self._telemetry,
-            repository=self._repository,
-            clock=self._clock,
-            reporter=self._reporter,
-            learn_from_outcome=self._learn_from_outcome,
-        )
+        with self._activity.track():
+            result = reconcile(
+                text,
+                self._vocabulary.get_word_mappings(),
+                self._vocabulary.get_fuzzy_words(),
+                PHONETIC_ALPHABET,
+                _FUZZY_THRESHOLD,
+                _FUZZY_THRESHOLD,
+            )
+            outcome = route_command(
+                result,
+                surface_matcher=self._surface_matcher,
+                snapper=self._snapper,
+                command_dispatcher=self._command_dispatcher,
+                kneeboard_sink=self._kneeboard_sink,
+                telemetry=self._telemetry,
+                repository=self._repository,
+                clock=self._clock,
+                reporter=self._reporter,
+                learn_from_outcome=self._learn_from_outcome,
+            )
         self._reporter.report(
             f"Simulated utterance: '{text}' -> sent '{outcome.sent_text}' to {outcome.destination}",
             StatusLevel.DETAIL,
