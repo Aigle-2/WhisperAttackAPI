@@ -13,12 +13,14 @@ from dataclasses import dataclass
 
 from rapidfuzz import fuzz
 
+from vaivox.domain.commands.dynamic_patterns import PatternMatch, best_dynamic_match
 from vaivox.domain.commands.model import (
     CommandResolution,
     CommandResolutionDecision,
     CommandSurface,
     DispatchTargetKind,
     VaicomF10Action,
+    VoiceAttackCommand,
 )
 from vaivox.domain.reconciliation.snapper import DEFAULT_HIGH, DEFAULT_LOW, DEFAULT_MARGIN
 
@@ -91,11 +93,14 @@ class CommandSurfaceResolver:
         """The frozen command-surface index."""
         return self._surfaces
 
-    def resolve(self, text: str) -> CommandResolution:
+    def resolve(self, text: str, current_aircraft: str | None = None) -> CommandResolution:
         """Resolve ``text`` to a command surface or abstain/raw.
 
         Args:
             text: The reconciled command text before typed dispatch.
+            current_aircraft: The live current aircraft (for profile-pattern scope
+                priority, ADR-0012), or ``None`` when unknown. Runtime state is supplied
+                by the caller so the resolver itself stays pure.
 
         Returns:
             A command resolution. Only ``RESOLVED`` should trigger typed dispatch.
@@ -106,6 +111,35 @@ class CommandSurfaceResolver:
         if not query or not self._surfaces:
             return CommandResolution(CommandResolutionDecision.RAW)
 
+        # Structural phase (ADR-0012): a complete, ordered instantiation of a bracketed
+        # profile pattern dispatches the concretized VoiceAttack command (a true
+        # structural exact match, score 100 — never synthetic confidence). The single
+        # kind-priority rule: it outranks every static resolution EXCEPT an utterance
+        # the static phases resolve to a live, available mission-F10 action at score
+        # 100 — the mission ``doAction`` dispatch wins and is never silently rewritten
+        # onto the VoiceAttack transport. Partial/garbled evidence yields no structural
+        # match and falls through to the static phases below (their conservative
+        # abstain bands stay in charge).
+        structural = best_dynamic_match(text, self._surfaces, current_aircraft)
+        if structural is None:
+            return self._resolve_static(query)
+        if any(
+            surface.available and isinstance(surface.dispatch_target, VaicomF10Action)
+            for surface in self._surfaces
+        ):
+            static = self._resolve_static(query)
+            if (
+                static.decision is CommandResolutionDecision.RESOLVED
+                and static.surface is not None
+                and static.surface.available
+                and isinstance(static.surface.dispatch_target, VaicomF10Action)
+                and static.score >= 100.0
+            ):
+                return static
+        return _structural_resolution(structural)
+
+    def _resolve_static(self, query: str) -> CommandResolution:
+        """Run the static phases: combined-callsign, exact, anchored, embedded, fuzzy."""
         combined = self._combined_callsign_rejection(query)
         if combined is not None:
             return combined
@@ -465,6 +499,32 @@ def _resolved_or_rejected(match: _SurfaceScore) -> CommandResolution:
         surface=surface,
         matched_alias=match.matched_alias,
         score=match.score,
+    )
+
+
+def _structural_resolution(match: PatternMatch) -> CommandResolution:
+    """Freeze a structural pattern match into a resolved command resolution.
+
+    The matched surface is re-issued with the **concretized** command text as its
+    dispatch target (slots filled with the spoken values) — the profile pattern is the
+    label users see; the concrete utterance is what VoiceAttack can execute.
+    """
+    surface = CommandSurface(
+        id=match.surface.id,
+        label=match.surface.label,
+        aliases=match.surface.aliases,
+        source=match.surface.source,
+        scope=match.surface.scope,
+        dispatch_target=VoiceAttackCommand(match.command_text),
+        semantic_aliases=match.surface.semantic_aliases,
+        available=match.surface.available,
+        unavailable_reason=match.surface.unavailable_reason,
+    )
+    return CommandResolution(
+        CommandResolutionDecision.RESOLVED,
+        surface=surface,
+        matched_alias=match.surface.label,
+        score=100.0,
     )
 
 

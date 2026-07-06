@@ -181,18 +181,24 @@ but never anything that does I/O (sockets, files, mic, network, UI).
     to the microsecond window between that read and `sendto` (inherent to fire-and-forget
     UDP; not fully closed).
     F10 dispatch is fire-and-forget (no `match`); telemetry records `resolution` + typed
-    `dispatch`. A dynamic VoiceAttack pattern matcher
-    (`infrastructure/voiceattack/dynamic_patterns.py`) decorates the resolver for profile
-    patterns like `[Set;Select] TACAN [channel] [0..9] [0..9]`, but only resolves
+    `dispatch`. Dynamic VoiceAttack profile patterns like
+    `[Set;Select] TACAN [channel] [0..9] [0..9]` resolve through the resolver's
+    **structural phase** (`domain/commands/dynamic_patterns.py` — the pattern parsing,
+    failure-memoized ordered matcher, aircraft-scope priority, and rank/tie discipline
+    are all pure domain logic, so **every resolution-policy decision lives in one
+    place**; `infrastructure/voiceattack/dynamic_patterns.py` is only the runtime shim
+    injecting the live current aircraft into `resolve`). The phase only accepts
     **structural exact matches** — every utterance token consumed in profile order,
     contiguous literal coverage, every slot value actually spoken (never defaulted) —
-    anything partial falls through to the domain resolver/snapper. It decorates **only
+    anything partial falls through to the static phases/snapper. It considers **only
     surfaces whose dispatch target is a static `VoiceAttackCommand`** — a bracketed
     mission-F10 label (e.g. `SMOKE [RED]`) is never rewritten into a VoiceAttack dispatch;
-    it falls through so the typed F10 path and its availability fail-closed stay in
-    charge — and a strict rank tie between structurally complete matches that would
-    dispatch *different* concrete commands abstains to the delegate instead of picking
-    the first by index order; it carries its own eval
+    the typed F10 path and its availability fail-closed stay in charge — and a strict
+    rank tie between structurally complete matches that would dispatch *different*
+    concrete commands abstains instead of picking the first by index order. The single
+    kind-priority rule lives in `CommandSurfaceResolver.resolve`: a structural match
+    outranks every static resolution except an exact live available mission-F10 action
+    (score 100), which always dispatches the mission `doAction`. It carries its own eval
     gate (`tests/eval/test_voiceattack_dynamic_eval.py`, `wrong_match == 0`). When no
     surface resolves, the legacy snapper picks a static `VoiceAttackCommand`. The earlier "F10 via a VoiceAttack `Action …` alias" amendment was
     a dead end and is removed. Transport confirmed live (`actionsequence:[0]` fired
