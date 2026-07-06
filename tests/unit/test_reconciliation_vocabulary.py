@@ -4,8 +4,8 @@ from __future__ import annotations
 
 from datetime import datetime
 
-from vaivox.application.vocabulary_commands import AddWordMapping
-from vaivox.domain.vocabulary.model import VocabularyEntry, VocabularyKind
+from vaivox.application.vocabulary_commands import AddWordMapping, ForgetWordMapping
+from vaivox.domain.vocabulary.model import VocabularyEntry, VocabularyKind, VocabularyOrigin
 from vaivox.infrastructure.vocabulary.jsonl_repository import JsonlVocabularyRepository
 from vaivox.infrastructure.vocabulary.reconciliation_vocabulary import (
     RepositoryReconciliationVocabulary,
@@ -36,6 +36,76 @@ def test_projection_reads_structured_fuzzy_words_and_mappings(tmp_path) -> None:
 
     assert vocabulary.get_fuzzy_words() == ["Kobuleti"]
     assert vocabulary.get_word_mappings() == {"tawa": "Tower", "tower": "Tower"}
+
+
+def _learned(entry_id: str, term: str, aliases: tuple[str, ...]) -> VocabularyEntry:
+    return VocabularyEntry(
+        id=entry_id,
+        kind=VocabularyKind.WORD_MAPPING,
+        term=term,
+        aliases=aliases,
+        origin=VocabularyOrigin.LEARNED,
+    )
+
+
+def test_learned_mappings_are_projected_separately_from_curated(tmp_path) -> None:
+    repo = JsonlVocabularyRepository(str(tmp_path))
+    repo.add(
+        VocabularyEntry(
+            id="tower", kind=VocabularyKind.WORD_MAPPING, term="Tower", aliases=("tawa",)
+        ),
+        FakeClock().now(),
+    )
+    repo.add(
+        _learned("learned-rejoin", "Texaco request rejoin", ("texaco rejon",)), FakeClock().now()
+    )
+    vocabulary = RepositoryReconciliationVocabulary(repo)
+
+    # Curated and learned mappings apply at different pipeline stages; neither leaks
+    # into the other's projection.
+    assert vocabulary.get_word_mappings() == {"tawa": "Tower"}
+    assert vocabulary.get_learned_word_mappings() == {"texaco rejon": "Texaco request rejoin"}
+
+
+def test_learned_alias_colliding_with_a_curated_alias_is_dropped(tmp_path) -> None:
+    repo = JsonlVocabularyRepository(str(tmp_path))
+    repo.add(
+        VocabularyEntry(
+            id="tower", kind=VocabularyKind.WORD_MAPPING, term="Tower", aliases=("tawa",)
+        ),
+        FakeClock().now(),
+    )
+    repo.add(
+        _learned("learned-hijack", "Something else", ("Tawa", "safe alias")), FakeClock().now()
+    )
+    vocabulary = RepositoryReconciliationVocabulary(repo)
+
+    # Auto-learning can never override curated vocabulary: the colliding alias is
+    # dropped (case-insensitively); the non-colliding one survives.
+    assert vocabulary.get_word_mappings() == {"tawa": "Tower"}
+    assert vocabulary.get_learned_word_mappings() == {"safe alias": "Something else"}
+
+
+def test_forget_word_mapping_removes_only_learned_entries(tmp_path) -> None:
+    repo = JsonlVocabularyRepository(str(tmp_path))
+    repo.add(
+        VocabularyEntry(
+            id="tower", kind=VocabularyKind.WORD_MAPPING, term="Tower", aliases=("tawa",)
+        ),
+        FakeClock().now(),
+    )
+    repo.add(
+        _learned("learned-rejoin", "Texaco request rejoin", ("texaco rejon",)), FakeClock().now()
+    )
+    forget = ForgetWordMapping(repo)
+
+    assert forget.execute("learned-rejoin") is True  # un-learn removes the LEARNED entry
+    assert forget.execute("tower") is False  # curated entries are protected
+    assert forget.execute("unknown-id") is False
+
+    vocabulary = RepositoryReconciliationVocabulary(repo)
+    assert vocabulary.get_learned_word_mappings() == {}
+    assert vocabulary.get_word_mappings() == {"tawa": "Tower"}
 
 
 def test_add_word_mapping_extends_existing_default_entry(tmp_path) -> None:

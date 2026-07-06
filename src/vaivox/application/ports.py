@@ -288,7 +288,10 @@ class ReconciliationVocabulary(Protocol):
     """
 
     def get_word_mappings(self) -> Mapping[str, str]:
-        """Return the effective alias-to-replacement word mappings."""
+        """Return the curated alias-to-replacement word mappings (raw-text stage)."""
+
+    def get_learned_word_mappings(self) -> Mapping[str, str]:
+        """Return ``LEARNED``-origin mappings, applied on the cleaned text (ADR-0006)."""
 
     def get_fuzzy_words(self) -> Sequence[str]:
         """Return the candidate words for fuzzy correction."""

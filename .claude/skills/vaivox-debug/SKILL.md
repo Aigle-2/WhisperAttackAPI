@@ -63,6 +63,7 @@ actions (§4).
 | `POST` | `/reconcile/simulate` | **gated** — reconcile + actually dispatch `{"text": "..."}` (§4) |
 | `POST` | `/vocabulary/reload` | **gated** — re-read the phrase index from disk + hot-apply (§4) |
 | `POST` | `/vocabulary/generate` | **gated** — regenerate from VAICOM + hot-apply (§4) |
+| `POST` | `/vocabulary/forget` | **gated** — remove a LEARNED mapping by `{"id": "..."}` (un-learn; curated entries refused) |
 
 ### `GET /metrics`
 

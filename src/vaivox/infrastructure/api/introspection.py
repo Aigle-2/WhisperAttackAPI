@@ -18,6 +18,7 @@ Endpoints:
     POST /reconcile/simulate  -> ``{"text": "..."}`` -> reconcile + **dispatch** (gated)
     POST /vocabulary/reload   -> re-read the phrase index from disk + hot-apply (gated)
     POST /vocabulary/generate -> regenerate from VAICOM + hot-apply (gated)
+    POST /vocabulary/forget   -> ``{"id": "..."}`` -> remove a LEARNED mapping (gated)
 """
 
 from __future__ import annotations
@@ -42,6 +43,7 @@ from vaivox.application.queries import (
 )
 from vaivox.application.record_command import SimulateUtterance
 from vaivox.application.refresh_vocabulary import RefreshVocabulary, ReloadVocabulary
+from vaivox.application.vocabulary_commands import ForgetWordMapping
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -56,7 +58,14 @@ MAX_NEAR_MISS_WINDOW = 5000
 _LOCALHOST_NAMES = {"localhost"}
 
 #: POST paths for the gated mutating actions (ADR-0010), 403 unless actions are enabled.
-_ACTION_PATHS = frozenset({"/vocabulary/reload", "/vocabulary/generate", "/reconcile/simulate"})
+_ACTION_PATHS = frozenset(
+    {
+        "/vocabulary/reload",
+        "/vocabulary/generate",
+        "/vocabulary/forget",
+        "/reconcile/simulate",
+    }
+)
 
 #: Upper bound on how many unread request-body bytes a handler discards before replying.
 _MAX_DRAIN_BYTES = 1 << 20
@@ -89,6 +98,7 @@ class _IntrospectionHTTPServer(ThreadingHTTPServer):
         refresh_vocabulary: RefreshVocabulary,
         reload_vocabulary: ReloadVocabulary,
         simulate: SimulateUtterance,
+        forget_word_mapping: ForgetWordMapping,
         token: str | None,
         actions_enabled: bool,
         max_post_bytes: int,
@@ -103,6 +113,7 @@ class _IntrospectionHTTPServer(ThreadingHTTPServer):
         self.refresh_vocabulary = refresh_vocabulary
         self.reload_vocabulary = reload_vocabulary
         self.simulate = simulate
+        self.forget_word_mapping = forget_word_mapping
         self.token = token
         self.actions_enabled = actions_enabled
         self.max_post_bytes = max_post_bytes
@@ -256,12 +267,23 @@ class _IntrospectionRequestHandler(BaseHTTPRequestHandler):
             text = self._read_text_payload()
             if text is not None:
                 self._send_json(HTTPStatus.OK, asdict(self._api.simulate.execute(text)))
+            return
+        if path == "/vocabulary/forget":
+            entry_id = self._read_json_field("id")
+            if entry_id is not None:
+                forgotten = self._api.forget_word_mapping.execute(entry_id)
+                self._send_json(HTTPStatus.OK, {"forgotten": forgotten, "id": entry_id})
 
     def _read_text_payload(self) -> str | None:
-        """Read and validate a ``{"text": "..."}`` JSON body, sending 400 on failure.
+        """Read and validate a ``{"text": "..."}`` JSON body, sending 400 on failure."""
+        return self._read_json_field("text")
+
+    def _read_json_field(self, field: str) -> str | None:
+        """Read one string ``field`` from the JSON body, sending 400 on failure.
 
         Returns:
-            The ``text`` string, or ``None`` after a 400 response (invalid JSON or no text).
+            The field's string value, or ``None`` after a 400 response (invalid JSON or
+            missing/non-string field).
         """
         content_length_header = self.headers.get("Content-Length", "0")
         try:
@@ -282,11 +304,11 @@ class _IntrospectionRequestHandler(BaseHTTPRequestHandler):
         except json.JSONDecodeError:
             self._send_json(HTTPStatus.BAD_REQUEST, {"error": "invalid JSON body"})
             return None
-        text = payload.get("text") if isinstance(payload, dict) else None
-        if not isinstance(text, str):
-            self._send_json(HTTPStatus.BAD_REQUEST, {"error": "missing 'text' field"})
+        value = payload.get(field) if isinstance(payload, dict) else None
+        if not isinstance(value, str):
+            self._send_json(HTTPStatus.BAD_REQUEST, {"error": f"missing '{field}' field"})
             return None
-        return text
+        return value
 
     def log_message(self, format: str, *args: object) -> None:
         _LOGGER.debug("introspection api: " + format, *args)
@@ -306,6 +328,7 @@ class IntrospectionServer:
         refresh_vocabulary: RefreshVocabulary,
         reload_vocabulary: ReloadVocabulary,
         simulate: SimulateUtterance,
+        forget_word_mapping: ForgetWordMapping,
         host: str = DEFAULT_API_HOST,
         port: int = DEFAULT_API_PORT,
         token: str | None = None,
@@ -324,6 +347,7 @@ class IntrospectionServer:
             refresh_vocabulary: The generate-vocabulary action use case (gated).
             reload_vocabulary: The reload-vocabulary-from-disk action use case (gated).
             simulate: The simulate-utterance action use case (gated; dispatches for real).
+            forget_word_mapping: The un-learn action use case (gated; LEARNED entries only).
             host: Bind address (localhost by default).
             port: Bind port (0 selects an ephemeral port).
             token: Optional bearer token required on every request.
@@ -340,6 +364,7 @@ class IntrospectionServer:
         self._refresh_vocabulary = refresh_vocabulary
         self._reload_vocabulary = reload_vocabulary
         self._simulate = simulate
+        self._forget_word_mapping = forget_word_mapping
         self._host = host
         self._port = port
         self._token = token or None
@@ -371,6 +396,7 @@ class IntrospectionServer:
             self._refresh_vocabulary,
             self._reload_vocabulary,
             self._simulate,
+            self._forget_word_mapping,
             self._token,
             self._actions_enabled,
             self._max_post_bytes,

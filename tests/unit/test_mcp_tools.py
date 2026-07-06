@@ -40,6 +40,9 @@ class FakeConfig:
     def get_word_mappings(self):
         return {}
 
+    def get_learned_word_mappings(self):
+        return {}
+
     def get_fuzzy_words(self):
         return FUZZY_WORDS
 

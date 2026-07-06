@@ -43,7 +43,7 @@ from vaivox.application.refresh_vocabulary import (
 )
 from vaivox.application.shutdown import Shutdown
 from vaivox.application.utterance_activity import UtteranceActivity
-from vaivox.application.vocabulary_commands import AddWordMapping
+from vaivox.application.vocabulary_commands import AddWordMapping, ForgetWordMapping
 from vaivox.domain.commands.model import CommandSurface, MissionMenuEntry, VoiceAttackCommand
 from vaivox.domain.commands.resolver import CommandSurfaceResolver
 from vaivox.domain.reconciliation.snapper import (
@@ -404,6 +404,7 @@ def build(
                 learn_from_outcome,
                 activity,
             ),
+            ForgetWordMapping(vocabulary_repository),
             host=config.get_api_host(),
             port=config.get_api_port(),
             token=config.get_setting("api_token", ""),

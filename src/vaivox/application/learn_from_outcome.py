@@ -32,16 +32,26 @@ close-but-not-confident candidates), so learning fires when the outcome is ``mat
 from __future__ import annotations
 
 import logging
+from datetime import timedelta
 from enum import Enum
 
 from vaivox.application.ports import Clock, VocabularyRepository
 from vaivox.domain.reconciliation.model import ReconciliationResult
 from vaivox.domain.reconciliation.snapper import SnapDecision, SnapResult
 from vaivox.domain.telemetry.model import MatchOutcome
+from vaivox.domain.vocabulary.governor import VocabularyGovernor
 from vaivox.domain.vocabulary.learning import LearnedProposal, propose_from_near_miss
-from vaivox.domain.vocabulary.model import VocabularyKind
+from vaivox.domain.vocabulary.model import EvictionPolicy, VocabularyKind, VocabularyOrigin
 
 _LOGGER = logging.getLogger(__name__)
+
+#: Governance for auto-applied LEARNED mappings: cap their count (curated entries are
+#: protected and not counted here) and give a fresh entry two weeks to prove useful before
+#: it can be evicted. Applied after every auto-apply write, so LEARNED growth is bounded
+#: exactly where it happens.
+LEARNED_MAPPING_POLICY = EvictionPolicy(max_entries=200, grace_window=timedelta(days=14))
+
+_GOVERNOR = VocabularyGovernor()
 
 
 class ApplyPolicy(Enum):
@@ -72,18 +82,22 @@ class LearnFromOutcome:
         clock: Clock,
         *,
         policy: ApplyPolicy = ApplyPolicy.PROPOSE_ONLY,
+        learned_policy: EvictionPolicy = LEARNED_MAPPING_POLICY,
     ) -> None:
         """Wire the repository, the clock, and the apply policy.
 
         Args:
             repository: The vocabulary repository a ``LEARNED`` entry is written through on
-                auto-apply (and read for id-collision avoidance).
+                auto-apply (and read for merge-by-term / id-collision avoidance).
             clock: The clock supplying the new entry's seed ``last_used`` (grace window).
             policy: Propose-only (default, human-in-the-loop) or auto-apply.
+            learned_policy: The governance cap/grace applied to ``LEARNED`` mappings after
+                every auto-apply write (bounds learned growth where it happens).
         """
         self._repository = repository
         self._clock = clock
         self._policy = policy
+        self._learned_policy = learned_policy
 
     def execute(
         self,
@@ -125,11 +139,14 @@ class LearnFromOutcome:
             # No candidate valid phrases to learn toward (e.g. an empty phrase index).
             return None
 
-        existing_ids = frozenset(
-            governed.id for governed in self._repository.load(VocabularyKind.WORD_MAPPING)
+        existing_entries = tuple(
+            governed.entry for governed in self._repository.load(VocabularyKind.WORD_MAPPING)
         )
+        # The alias is the CLEANED-stage text — the stage learned mappings are applied at
+        # in the pipeline. Deriving it from the post-fuzzy command text produced aliases
+        # that could never re-fire (and grew duplicates on every recurrence).
         proposal = propose_from_near_miss(
-            result.command_text, candidates, existing_ids=existing_ids
+            result.cleaned_text, candidates, existing_entries=existing_entries
         )
         if proposal is None:
             return None
@@ -137,11 +154,13 @@ class LearnFromOutcome:
         if self._policy is ApplyPolicy.AUTO_APPLY:
             self._repository.add(proposal.entry, self._clock.now())
             _LOGGER.info(
-                "Learned mapping '%s' -> '%s' (auto-apply, score %.1f).",
+                "Learned mapping '%s' -> '%s' (auto-apply%s, score %.1f).",
                 proposal.utterance,
                 proposal.nearest_phrase,
+                ", merged" if proposal.merges_existing else "",
                 proposal.score,
             )
+            self._govern_learned()
         else:
             _LOGGER.info(
                 "Vocabulary proposal (propose-only): '%s' -> '%s' (score %.1f).",
@@ -150,6 +169,26 @@ class LearnFromOutcome:
                 proposal.score,
             )
         return proposal
+
+    def _govern_learned(self) -> None:
+        """Bound LEARNED mapping growth after an auto-apply write (ADR-0004).
+
+        Only ``LEARNED`` entries are governed (curated entries are never candidates and do
+        not consume cap slots); evicted ids are dropped from the persisted set.
+        """
+        governed = self._repository.load(VocabularyKind.WORD_MAPPING)
+        learned = [entry for entry in governed if entry.entry.origin is VocabularyOrigin.LEARNED]
+        outcome = _GOVERNOR.govern(learned, self._learned_policy, self._clock.now())
+        if not outcome.evicted:
+            return
+        evicted_ids = {entry.id for entry in outcome.evicted}
+        kept = [entry for entry in governed if entry.id not in evicted_ids]
+        self._repository.replace_entries(VocabularyKind.WORD_MAPPING, kept)
+        _LOGGER.info(
+            "Evicted %d least-recently-used learned mapping(s): %s",
+            len(outcome.evicted),
+            ", ".join(sorted(evicted_ids)),
+        )
 
     @staticmethod
     def _is_near_miss(snap: SnapResult | None, match: MatchOutcome | None) -> bool:

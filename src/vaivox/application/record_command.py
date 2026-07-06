@@ -196,6 +196,7 @@ class StopAndReconcile:
                 PHONETIC_ALPHABET,
                 _FUZZY_THRESHOLD,
                 _FUZZY_THRESHOLD,
+                learned_word_mappings=self._vocabulary.get_learned_word_mappings(),
             )
             _LOGGER.info("Cleaned transcription: %s", result.cleaned_text)
             _LOGGER.info("Fuzzy-corrected transcription: %s", result.command_text)
@@ -460,6 +461,7 @@ class SimulateUtterance:
                 PHONETIC_ALPHABET,
                 _FUZZY_THRESHOLD,
                 _FUZZY_THRESHOLD,
+                learned_word_mappings=self._vocabulary.get_learned_word_mappings(),
             )
             outcome = route_command(
                 result,

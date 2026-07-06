@@ -158,6 +158,9 @@ class EmptyVocabulary:
     def get_word_mappings(self) -> dict[str, str]:
         return {}
 
+    def get_learned_word_mappings(self) -> dict[str, str]:
+        return {}
+
     def get_fuzzy_words(self) -> list[str]:
         return []
 

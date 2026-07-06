@@ -108,6 +108,7 @@ class DryRunReconcile:
             PHONETIC_ALPHABET,
             _FUZZY_THRESHOLD,
             _FUZZY_THRESHOLD,
+            learned_word_mappings=self._vocabulary.get_learned_word_mappings(),
         )
         resolution = (
             None

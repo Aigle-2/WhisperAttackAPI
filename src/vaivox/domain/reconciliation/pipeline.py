@@ -49,6 +49,7 @@ def reconcile(
     phonetic_alphabet: Sequence[str],
     dcs_threshold: int = _DEFAULT_FUZZY_THRESHOLD,
     phonetic_threshold: int = _DEFAULT_FUZZY_THRESHOLD,
+    learned_word_mappings: Mapping[str, str] | None = None,
 ) -> ReconciliationResult:
     """Clean a raw transcript and fuzzy-correct it into a command.
 
@@ -59,13 +60,23 @@ def reconcile(
         phonetic_alphabet: The NATO phonetic-alphabet words.
         dcs_threshold: Minimum score (0-100) to accept a DCS fuzzy match.
         phonetic_threshold: Minimum score (0-100) to accept a phonetic match.
+        learned_word_mappings: ``LEARNED``-origin aliases (ADR-0006), applied on the
+            **cleaned** text — after the deterministic cleanup, before fuzzy — because
+            their aliases are derived from that stage (a learned alias on the raw text
+            would never re-fire past punctuation/number-word variation). ``None`` or
+            empty is a no-op, preserving the legacy pipeline exactly.
 
     Returns:
         A :class:`ReconciliationResult` capturing the raw, cleaned, and command text.
+        ``cleaned_text`` is the deterministic cleanup output (before learned mappings),
+        keeping stage provenance stable; a learned rewrite shows up in ``command_text``.
     """
     cleaned = clean_transcription(text, word_mappings)
+    staged = (
+        replace_word_mappings(learned_word_mappings, cleaned) if learned_word_mappings else cleaned
+    )
     command = correct_dcs_and_phonetics_separately(
-        cleaned,
+        staged,
         fuzzy_words,
         phonetic_alphabet,
         dcs_threshold,

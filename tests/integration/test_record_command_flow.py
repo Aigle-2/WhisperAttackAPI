@@ -149,6 +149,9 @@ class FakeConfig:
     def get_word_mappings(self):
         return self._word_mappings
 
+    def get_learned_word_mappings(self):
+        return {}
+
     def get_fuzzy_words(self):
         return self._fuzzy_words
 

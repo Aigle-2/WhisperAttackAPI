@@ -233,10 +233,18 @@ but never anything that does I/O (sockets, files, mic, network, UI).
     `ReconciliationOutcome.match` and — on a match — stamps **live usage** via Tier 1
     attribution (`mark_used`/recency). Attribution is a surface-form Tier 1 proxy (the
     pipeline emits no per-edit provenance yet). The pipeline reads vocab **live from
-    `VocabularyRepository`**, so learned entries go live immediately in matching — which is
-    why `vocab_auto_learn` must stay **off** (default, propose-only) until the learning-loop
-    fixes land (no proposal score gate, alias derived at the wrong pipeline stage, no
-    merge-by-term, no un-learn path). Near-miss capture into telemetry
+    `VocabularyRepository`**, so learned entries go live immediately in matching. The
+    **learning-loop safety fixes are in**: proposals carry a score gate
+    (`DEFAULT_MIN_LEARN_SCORE`), the learned alias is derived from the **cleaned-stage**
+    text and applied at exactly that stage (`reconcile(..., learned_word_mappings=...)` —
+    curated mappings stay on the raw text; a learned alias colliding with a curated one is
+    dropped with a warning, never an override), recurring near-misses **merge by term**
+    into the existing LEARNED entry instead of duplicating, every auto-apply write runs the
+    **governance pass** (`LEARNED_MAPPING_POLICY`: cap 200 + 14-day grace, LRU eviction of
+    LEARNED entries only), and the **un-learn path** exists (`ForgetWordMapping` +
+    gated `POST /vocabulary/forget`). `vocab_auto_learn` still defaults **off**
+    (propose-only, human-in-the-loop) — enabling it is now a calibration/validation
+    decision, not a safety gap. Near-miss capture into telemetry
     (`SnapSummary.near_misses`) already lands on every abstain. The plugin builds from a
     committed `VaivoxVAPlugin.csproj` (net8.0); its pure return-channel logic is xunit-tested
     in CI (`plugin/VaivoxVAPlugin.Tests`, golden protocol vectors shared with the Python

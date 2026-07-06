@@ -76,6 +76,44 @@ class AddWordMapping:
         return updated_entry
 
 
+class ForgetWordMapping:
+    """Remove a ``LEARNED`` word mapping — the un-learn path (ADR-0006).
+
+    Only ``LEARNED``-origin entries can be forgotten: the curated vocabulary (shipped
+    defaults and human-added mappings) is never removable through this command, so a
+    mistaken auto-learned mapping can be rolled back without risking the seed data.
+    """
+
+    def __init__(self, repository: VocabularyRepository) -> None:
+        """Wire the repository port.
+
+        Args:
+            repository: The structured vocabulary repository.
+        """
+        self._repository = repository
+
+    def execute(self, entry_id: str) -> bool:
+        """Remove the ``LEARNED`` mapping with ``entry_id``.
+
+        Args:
+            entry_id: The id of the entry to forget.
+
+        Returns:
+            ``True`` when the entry existed, was ``LEARNED``, and was removed;
+            ``False`` otherwise (unknown id, or a protected curated entry).
+        """
+        wanted = entry_id.strip()
+        if not wanted:
+            return False
+        governed = self._repository.load(VocabularyKind.WORD_MAPPING)
+        target = next((entry for entry in governed if entry.id == wanted), None)
+        if target is None or target.entry.origin is not VocabularyOrigin.LEARNED:
+            return False
+        kept = [entry for entry in governed if entry.id != wanted]
+        self._repository.replace_entries(VocabularyKind.WORD_MAPPING, kept)
+        return True
+
+
 def _parse_aliases(aliases: str) -> list[str]:
     """Parse semicolon-separated aliases, preserving first-seen order."""
     seen: set[str] = set()

@@ -8,7 +8,17 @@ no I/O, no clock, no repository. These tests pin its deterministic shaping of a 
 from __future__ import annotations
 
 from vaivox.domain.vocabulary.learning import propose_from_near_miss
-from vaivox.domain.vocabulary.model import VocabularyKind, VocabularyOrigin
+from vaivox.domain.vocabulary.model import VocabularyEntry, VocabularyKind, VocabularyOrigin
+
+
+def _mapping(entry_id: str, term: str, aliases: tuple[str, ...], origin=VocabularyOrigin.LEARNED):
+    return VocabularyEntry(
+        id=entry_id,
+        kind=VocabularyKind.WORD_MAPPING,
+        term=term,
+        aliases=aliases,
+        origin=origin,
+    )
 
 
 def test_proposes_learned_word_mapping_from_best_candidate() -> None:
@@ -42,22 +52,77 @@ def test_utterance_equal_to_best_candidate_proposes_nothing() -> None:
     assert proposal is None
 
 
-def test_generated_id_avoids_collision_with_existing_ids() -> None:
-    first = propose_from_near_miss("texaco rejon", [("Texaco request rejoin", 90.0)])
-    assert first is not None
-    base_id = first.entry.id
+def test_score_gate_drops_a_low_confidence_candidate() -> None:
+    # A "nearest" phrase at similarity 25 is noise: writing a mapping toward it could
+    # rewrite future utterances to an unrelated command that then self-reinforces.
+    assert propose_from_near_miss("texaco rejon", [("Unrelated command", 25.0)]) is None
 
-    second = propose_from_near_miss(
+
+def test_same_term_learned_entry_is_merged_not_duplicated() -> None:
+    # A recurring near-miss toward an already-learned term reuses the entry's id, so the
+    # repository merges the new alias in instead of accumulating -2/-3 duplicates.
+    existing = _mapping("learned-texaco-request-rejoin", "Texaco request rejoin", ("texaco rejon",))
+
+    proposal = propose_from_near_miss(
         "texaco rejjon",
         [("Texaco request rejoin", 90.0)],
-        existing_ids=frozenset({base_id}),
+        existing_entries=[existing],
     )
-    assert second is not None
-    assert second.entry.id != base_id  # a -N suffix avoids the collision
+
+    assert proposal is not None
+    assert proposal.merges_existing is True
+    assert proposal.entry.id == "learned-texaco-request-rejoin"
+    assert proposal.entry.aliases == ("texaco rejjon",)  # the repository unions aliases
 
 
-def test_is_pure_default_existing_ids_not_shared_across_calls() -> None:
-    # The default frozenset() must not accumulate state between calls (mutable-default trap).
+def test_already_covered_alias_proposes_nothing() -> None:
+    existing = _mapping("learned-texaco-request-rejoin", "Texaco request rejoin", ("texaco rejon",))
+
+    proposal = propose_from_near_miss(
+        "Texaco  Rejon",  # case/space variant of the covered alias
+        [("Texaco request rejoin", 90.0)],
+        existing_entries=[existing],
+    )
+
+    assert proposal is None
+
+
+def test_curated_entry_owning_the_term_is_never_auto_grown() -> None:
+    # A DEFAULT-origin entry for the term makes this a human decision: merging an alias
+    # into curated vocabulary would make it un-forgettable (un-learn is LEARNED-only).
+    curated = _mapping(
+        "texaco-request-rejoin",
+        "Texaco request rejoin",
+        ("texaco rejoin please",),
+        origin=VocabularyOrigin.DEFAULT,
+    )
+
+    proposal = propose_from_near_miss(
+        "texaco rejon",
+        [("Texaco request rejoin", 90.0)],
+        existing_entries=[curated],
+    )
+
+    assert proposal is None
+
+
+def test_generated_id_avoids_collision_with_existing_entries() -> None:
+    # A different term whose slug collides (id already taken) gets a -N suffix.
+    other = _mapping("learned-texaco-request-rejoin", "Other term entirely", ("something",))
+
+    proposal = propose_from_near_miss(
+        "texaco rejon",
+        [("Texaco request rejoin", 90.0)],
+        existing_entries=[other],
+    )
+
+    assert proposal is not None
+    assert proposal.merges_existing is False
+    assert proposal.entry.id == "learned-texaco-request-rejoin-2"
+
+
+def test_is_pure_default_existing_entries_not_shared_across_calls() -> None:
+    # The default () must not accumulate state between calls (mutable-default trap).
     a = propose_from_near_miss("texaco rejon", [("Texaco request rejoin", 90.0)])
     b = propose_from_near_miss("texaco rejon", [("Texaco request rejoin", 90.0)])
     assert a is not None and b is not None

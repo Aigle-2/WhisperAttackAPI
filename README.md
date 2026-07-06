@@ -190,7 +190,7 @@ The default values should cover most cases but can be changed:
 - `dcs_install_dir` - DCS World install root override. Leave empty to auto-discover via the registry and Steam.
 - `api_enabled` / `api_host` / `api_port` / `api_token` / `api_actions_enabled` / `api_max_post_bytes` - Optional localhost introspection API (ADR-0010), off by default. Mutating actions additionally require `api_actions_enabled=true`.
 - `telemetry_enabled` - Local-only reconciliation telemetry (ADR-0006). Defaults to `true`.
-- `vocab_auto_learn` - Keep `false` (default). When off, near-miss learning proposals are only logged; turning it on would write LEARNED vocabulary entries automatically before the learning-loop safety fixes have landed.
+- `vocab_auto_learn` - `false` by default (recommended): near-miss learning proposals are only logged for human review (see `GET /near-misses`). When `true`, proposals are written automatically as LEARNED entries — score-gated, merged by term, capped with LRU eviction, and reversible via the gated `POST /vocabulary/forget` action.
 
 ### API key setup
 

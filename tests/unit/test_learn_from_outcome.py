@@ -195,3 +195,33 @@ def test_repository_failure_is_swallowed() -> None:
     )
 
     assert proposal is None  # the failed apply degrades to "no proposal", logged
+
+
+# -- governance: LEARNED growth is bounded on the auto-apply path ---------------------
+
+
+def test_auto_apply_governs_learned_growth(tmp_path) -> None:
+    from vaivox.domain.vocabulary.model import EvictionPolicy, VocabularyOrigin
+    from vaivox.infrastructure.vocabulary.jsonl_repository import JsonlVocabularyRepository
+
+    repo = JsonlVocabularyRepository(str(tmp_path))
+    learner = LearnFromOutcome(
+        repo,
+        FakeClock(),
+        policy=ApplyPolicy.AUTO_APPLY,
+        learned_policy=EvictionPolicy(max_entries=2, grace_window=None),
+    )
+
+    for index, term in enumerate(["Alpha Command", "Bravo Command", "Charlie Command"]):
+        learner.execute(
+            _result(f"utterance {index}"),
+            _abstained((term, 80.0)),
+            MatchOutcome(matched=False),
+        )
+
+    learned = [
+        governed
+        for governed in repo.load(VocabularyKind.WORD_MAPPING)
+        if governed.entry.origin is VocabularyOrigin.LEARNED
+    ]
+    assert len(learned) == 2  # the cap held: the LRU overflow entry was evicted

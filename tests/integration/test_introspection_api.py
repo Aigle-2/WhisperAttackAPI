@@ -51,6 +51,9 @@ class FakeConfig:
     def get_word_mappings(self):
         return {}
 
+    def get_learned_word_mappings(self):
+        return {}
+
     def get_fuzzy_words(self):
         return FUZZY_WORDS
 
@@ -128,6 +131,16 @@ class FakeSimulate:
         return RouteOutcome(destination="voiceattack", sent_text=text.title(), snap=None)
 
 
+class FakeForget:
+    def __init__(self, result=True):
+        self.ids = []
+        self._result = result
+
+    def execute(self, entry_id):
+        self.ids.append(entry_id)
+        return self._result
+
+
 def _make_server(
     token=None,
     telemetry=None,
@@ -135,6 +148,7 @@ def _make_server(
     refresh=None,
     reload=None,
     simulate=None,
+    forget=None,
     actions_enabled=False,
 ):
     config = FakeConfig()
@@ -150,6 +164,7 @@ def _make_server(
         refresh or FakeRefreshVocabulary(),
         reload or FakeReloadVocabulary(),
         simulate or FakeSimulate(),
+        forget or FakeForget(),
         host="127.0.0.1",
         port=0,
         token=token,
@@ -421,6 +436,7 @@ def test_bearer_token_is_enforced_when_configured():
     [
         ("/vocabulary/reload", {}),
         ("/vocabulary/generate", {}),
+        ("/vocabulary/forget", {"id": "learned-x"}),
         ("/reconcile/simulate", {"text": "texaco request"}),
     ],
 )
@@ -450,6 +466,30 @@ def test_forbidden_action_with_body_never_resets_the_connection():
             assert exc_info.value.code == 403
     finally:
         instance.stop()
+
+
+def test_forget_action_removes_a_learned_mapping_when_enabled():
+    forget = FakeForget(result=True)
+    instance, host, port = _running_server(actions_enabled=True, forget=forget)
+    try:
+        status, payload = _post(host, port, "/vocabulary/forget", {"id": "learned-rejoin"})
+    finally:
+        instance.stop()
+
+    assert status == 200
+    assert payload == {"forgotten": True, "id": "learned-rejoin"}
+    assert forget.ids == ["learned-rejoin"]
+
+
+def test_forget_without_id_is_bad_request_when_enabled():
+    instance, host, port = _running_server(actions_enabled=True)
+    try:
+        with pytest.raises(urllib.error.HTTPError) as exc_info:
+            _post(host, port, "/vocabulary/forget", {})
+    finally:
+        instance.stop()
+
+    assert exc_info.value.code == 400
 
 
 def test_generate_action_forces_regeneration_when_enabled():

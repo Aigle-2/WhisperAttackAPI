@@ -17,6 +17,19 @@ phrase (the canonical replacement) and ``aliases`` carries the spoken utterance,
 utterance of the same misheard surface form is corrected toward the valid command. Only
 ``LEARNED`` entries are ever proposed — they alone are evictable (the seed vocabulary is
 never touched).
+
+Safety rails (the learning-loop audit fixes):
+
+- **Score gate** — a candidate below :data:`DEFAULT_MIN_LEARN_SCORE` is noise, not a
+  near-miss; no proposal is made (a garbage mapping would self-reinforce once applied).
+- **Merge-by-term** — when a ``LEARNED`` entry for the same term already exists, the
+  proposal reuses its id so the repository merges the new alias into it instead of
+  accumulating ``-2``/``-3`` duplicate entries; an alias the entry already covers yields
+  no proposal at all.
+- **Curated entries are never touched** — when a ``DEFAULT``-origin entry already owns the
+  term, no proposal is made: silently growing a curated entry from auto-learning would make
+  the alias un-forgettable (un-learn only removes ``LEARNED`` entries). The near-miss
+  review report is the surface for that human decision.
 """
 
 from __future__ import annotations
@@ -29,6 +42,11 @@ from vaivox.domain.vocabulary.model import (
     VocabularyKind,
     VocabularyOrigin,
 )
+
+#: Below this similarity the "nearest" phrase is noise, not a near-miss: writing a mapping
+#: toward it could rewrite future utterances to an unrelated command that then matches and
+#: self-reinforces. Aligned with the snapper's abstain-band floor (``DEFAULT_LOW``).
+DEFAULT_MIN_LEARN_SCORE = 60.0
 
 
 @dataclass(frozen=True)
@@ -44,44 +62,51 @@ class LearnedProposal:
         nearest_phrase: The closest valid command phrase — the proposed replacement (``term``).
         score: The similarity (0-100) of ``utterance`` to ``nearest_phrase`` (the near-miss
             score that motivated the proposal), for ranking/observability.
-        entry: The concrete ``LEARNED`` :class:`VocabularyEntry` to add on auto-apply.
+        entry: The concrete ``LEARNED`` :class:`VocabularyEntry` to add on auto-apply. When
+            ``merges_existing`` is true its id is an existing entry's, so the repository
+            merges the alias in rather than adding a duplicate.
+        merges_existing: Whether the proposal extends an existing ``LEARNED`` entry for the
+            same term instead of creating a new one.
     """
 
     utterance: str
     nearest_phrase: str
     score: float
     entry: VocabularyEntry
+    merges_existing: bool = False
 
 
 def propose_from_near_miss(
     utterance: str,
     candidates: Sequence[tuple[str, float]],
     *,
-    existing_ids: frozenset[str] = frozenset(),
+    existing_entries: Sequence[VocabularyEntry] = (),
+    min_score: float = DEFAULT_MIN_LEARN_SCORE,
 ) -> LearnedProposal | None:
     """Derive a learned word-mapping proposal from a near-miss, or ``None`` (pure).
 
     The single deterministic rule: map the (normalized) ``utterance`` surface form to the
     best-scoring valid candidate phrase as a ``LEARNED`` ``WORD_MAPPING`` (``term`` =
     candidate, ``aliases`` = the utterance). No proposal is made when there is no signal to
-    learn from — a blank utterance, no candidates, or an utterance that already *is* the best
-    candidate (nothing to correct toward).
+    learn from — a blank utterance, no candidates, a best candidate below ``min_score``,
+    an utterance that already *is* the best candidate, an alias the term's entry already
+    covers, or a term owned by a curated (non-``LEARNED``) entry.
 
     The function is pure and total: same inputs, same output; it never touches disk, the
-    clock, or a repository. ``existing_ids`` only steers the generated id away from a
-    collision; it does not gate the proposal.
+    clock, or a repository.
 
     Args:
-        utterance: The reconciled command text that VoiceAttack did not match (or that the
-            snapper abstained on).
+        utterance: The reconciled text that VoiceAttack did not match (or that the snapper
+            abstained on), at the pipeline stage learned mappings are applied at.
         candidates: The nearest valid phrases as ``(phrase, score)`` pairs, best first (the
             snapper's near-misses, or any phrase index lookup). Only the best is used.
-        existing_ids: Ids already present in the ``WORD_MAPPING`` store, so the proposal's id
-            avoids a collision (a ``-N`` suffix is appended when needed).
+        existing_entries: The current ``WORD_MAPPING`` entries, used to merge by term, skip
+            already-covered aliases, protect curated entries, and steer a new id away from
+            collisions.
+        min_score: The score gate; a best candidate below it yields no proposal.
 
     Returns:
-        A :class:`LearnedProposal`, or ``None`` when there is nothing to learn (blank
-        utterance, no candidates, or the utterance already equals the best candidate).
+        A :class:`LearnedProposal`, or ``None`` when there is nothing (safe) to learn.
     """
     spoken = utterance.strip()
     if not spoken or not candidates:
@@ -89,9 +114,37 @@ def propose_from_near_miss(
 
     nearest_phrase, score = candidates[0]
     nearest_phrase = nearest_phrase.strip()
-    if not nearest_phrase or _normalize(spoken) == _normalize(nearest_phrase):
+    if not nearest_phrase or score < min_score:
+        return None
+    if _normalize(spoken) == _normalize(nearest_phrase):
         return None
 
+    term_key = _normalize(nearest_phrase)
+    owner = next(
+        (entry for entry in existing_entries if _normalize(entry.term) == term_key),
+        None,
+    )
+    if owner is not None:
+        if any(_normalize(alias) == _normalize(spoken) for alias in owner.aliases):
+            return None  # already covered — nothing new to learn
+        if owner.origin is not VocabularyOrigin.LEARNED:
+            return None  # curated entry owns the term — a human decision, never auto-grown
+        entry = VocabularyEntry(
+            id=owner.id,
+            kind=VocabularyKind.WORD_MAPPING,
+            term=owner.term,
+            aliases=(spoken,),
+            origin=VocabularyOrigin.LEARNED,
+        )
+        return LearnedProposal(
+            utterance=spoken,
+            nearest_phrase=owner.term,
+            score=score,
+            entry=entry,
+            merges_existing=True,
+        )
+
+    existing_ids = frozenset(entry.id for entry in existing_entries)
     entry = VocabularyEntry(
         id=_unique_id(_slug(nearest_phrase), existing_ids),
         kind=VocabularyKind.WORD_MAPPING,
