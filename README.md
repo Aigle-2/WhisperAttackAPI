@@ -6,7 +6,7 @@ This fork keeps the WhisperAttack workflow but adds a provider-agnostic STT back
 
 This is a fork for further integration of **KneeboardWhisper** by the amazing creator [@BojoteX](https://github.com/BojoteX). A special thank you goes to [@hradec](https://github.com/hradec), whose original script used Google Voice Recognition, [@SeaTechNerd83](https://github.com/SeaTechNerd83) for helping combine the two approaches and creating a VA plugin and finally [@sleighzy](https://github.com/sleighzy) for VAICOM implementation and the lengthy list of bug fixes and enchancements that would fill this page
 
-In short, SeaTechNerd83 and I combined the two scripts to run voice commands through Whisper using BojoteX's code and then pushed it into VoiceAttack using hradec's code. To speed this up, I unified the codebase into one file and made it run a server to send commands to VoiceAttack. VAIVOX will run on any Nvidia GPU with 6GB or more of VRAM and will run along with DCS (performance tuning may be required for lower VRAM cards) although absolute minimum spec GPU has not yet been confirmed, RTX 2060 6gb and GTX 1070 8gb have been confirmed working stutter free alongside DCS in VR.
+In short, SeaTechNerd83 and I combined the two scripts to run voice commands through Whisper using BojoteX's code and then pushed it into VoiceAttack using hradec's code. To speed this up, I unified the codebase into one file and made it run a server to send commands to VoiceAttack. With the default API backend (ElevenLabs), VAIVOX uses no GPU at all. The optional local `faster_whisper` backend runs on any Nvidia GPU with 6GB or more of VRAM alongside DCS (RTX 2060 6GB and GTX 1070 8GB confirmed working stutter-free alongside DCS in VR), or on CPU.
 
 > **VAIVOX** is an independent companion project for the DCS voice ecosystem. It is **not
 > affiliated with, or endorsed by, VAICOM Community** — it simply works alongside it.
@@ -113,8 +113,10 @@ VAIVOX v<version>\
 ```
 
 Double-click `Install VAIVOX VoiceAttack Plugin.exe` to copy `VaivoxVAPlugin.dll` into
-`%APPDATA%\VoiceAttack2\Apps\VAIVOX` and, when detected, the local VoiceAttack install's
-`<VoiceAttack>\Apps\VAIVOX` folder.
+`%APPDATA%\VoiceAttack2\Apps\VAIVOX`. When a local VoiceAttack install is detected, the
+installer also **removes** any stale VAIVOX plugin copy from that install's `Apps` folder —
+the plugin lives only in the user Apps folder, so VoiceAttack never warns about a duplicate
+plugin GUID.
 
 The VoiceAttack plugin connects to the VAIVOX server on `127.0.0.1:65432`. Because VAIVOX
 ships a freshly-GUID'd plugin (separate from upstream WhisperAttack), re-point each
@@ -151,7 +153,7 @@ The default values should cover most cases but can be changed:
 - `stt_language` - Language hint for transcription, `en` by default for VAICOM English commands.
 - `stt_timeout_seconds` - API request timeout in seconds.
 - `stt_keyterm_sources` - Comma-separated sources used to build provider keyterms without duplicating vocabulary in `settings.cfg`.
-  - Supported values: `custom`, `phonetic_alphabet`, `fuzzy_words`, `word_mapping_replacements`, `word_mapping_aliases`, `dcs_default`, `vaicom`
+  - Supported values: `custom`, `phonetic_alphabet`, `fuzzy_words`, `word_mapping_replacements`, `word_mapping_aliases`, `dcs_default`, `vaicom`, `mission_f10`
 - `stt_keyterms_extra` - Optional comma-separated extra provider keyterms. Prefer structured vocabulary for domain terms.
 - `elevenlabs_api_key_env` - Environment variable containing the ElevenLabs API key. Defaults to `ELEVENLABS_API_KEY`.
 - `elevenlabs_model` - ElevenLabs model ID, `scribe_v2` by default.
@@ -177,6 +179,18 @@ The default values should cover most cases but can be changed:
   - `default` - this will use the current theme you have set for Windows
   - `dark` - dark mode
   - `light` - light mode
+- `voiceattack_await_result` - Read the plugin's match reply after each dispatched command (ADR-0006). Defaults to `true`; set to `false` to restore fire-and-forget dispatch.
+- `voiceattack_read_timeout` - Per-read reply timeout in seconds for the return channel. Defaults to `0.5`; the overall reply deadline is 3x this value.
+- `snap_high` / `snap_low` / `snap_margin` - Phrase-snap thresholds (ADR-0011). An inverted band set is reverted to the eval-calibrated defaults with a warning.
+- `mission_f10_poll_enabled` / `mission_f10_poll_interval_seconds` / `mission_f10_log_path` / `mission_f10_max_phrases` - Mission F10 overlay polling from the VAICOM log. Leave the path empty for auto-discovery.
+- `mission_f10_verbose_logging` - Detailed diagnostic block on each F10 poll (also toggleable in the Settings window).
+- `vaicom_f10_live_menu` - Enable the live DCS F10 menu link (hook self-install + UDP menu listener, ADR-0012). Defaults to `true`.
+- `vaicom_f10_host` / `vaicom_f10_port` - Where F10 action datagrams are sent (defaults `127.0.0.1:33491`).
+- `vaicom_f10_menu_port` - UDP port receiving the DCS hook's menu snapshots (default `33493`).
+- `dcs_install_dir` - DCS World install root override. Leave empty to auto-discover via the registry and Steam.
+- `api_enabled` / `api_host` / `api_port` / `api_token` / `api_actions_enabled` / `api_max_post_bytes` - Optional localhost introspection API (ADR-0010), off by default. Mutating actions additionally require `api_actions_enabled=true`.
+- `telemetry_enabled` - Local-only reconciliation telemetry (ADR-0006). Defaults to `true`.
+- `vocab_auto_learn` - Keep `false` (default). When off, near-miss learning proposals are only logged; turning it on would write LEARNED vocabulary entries automatically before the learning-loop safety fixes have landed.
 
 ### API key setup
 

@@ -310,17 +310,26 @@ def build(
 
     generator = VaicomVocabularyGenerator(config.app_data_location)
 
+    apply_phrase_index_lock = Lock()
+
     def apply_phrase_index() -> int:
-        base_phrases = load_phrase_index(config.app_data_location)
-        phrases = _merge_phrase_indexes(base_phrases, get_mission_phrases())
-        snapper.reload(phrases)
-        surface_resolver.reload(
-            _merge_command_surfaces(
-                _voiceattack_surfaces(load_command_catalog(config.app_data_location, base_phrases)),
-                get_mission_surfaces(),
+        # Serialized: reachable concurrently from the startup refresh thread, the UI
+        # Refresh button, the mission-poll thread, and the API action handlers. Without
+        # the lock, two interleaved appliers could leave the snapper and the surface
+        # resolver on different vocabulary generations until the next refresh.
+        with apply_phrase_index_lock:
+            base_phrases = load_phrase_index(config.app_data_location)
+            phrases = _merge_phrase_indexes(base_phrases, get_mission_phrases())
+            snapper.reload(phrases)
+            surface_resolver.reload(
+                _merge_command_surfaces(
+                    _voiceattack_surfaces(
+                        load_command_catalog(config.app_data_location, base_phrases)
+                    ),
+                    get_mission_surfaces(),
+                )
             )
-        )
-        return len(phrases)
+            return len(phrases)
 
     def apply_mission_phrase_index(snapshot: MissionVocabularySnapshot) -> int:
         nonlocal mission_display_phrases, mission_phrases, mission_surfaces

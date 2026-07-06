@@ -213,6 +213,12 @@ namespace VaivoxServerCommand
 
         public static void VA_Init1(dynamic vaProxy)
         {
+            // Re-arm the accept loop: VA_Exit1 clears this flag, and if VoiceAttack ever
+            // re-initializes the plugin in-process the listener would otherwise bind but
+            // never accept — connects land in the backlog and no command executes,
+            // silently.
+            _isRunning = true;
+
             // Version stamp (M6): log the plugin assembly + return-channel protocol version
             // at startup so a plugin/app mismatch is visible. The protocol version mirrors
             // Python's MATCH_PROTOCOL_VERSION (protocol.py) — the two are independently
@@ -458,9 +464,15 @@ namespace VaivoxServerCommand
             /// </summary>
             public void RunDeferred()
             {
+                // WaitForReturn must stay FALSE: the accept loop is serial, so blocking
+                // here until the (potentially multi-second) in-game radio call finishes
+                // would starve the next command's connection past the VAIVOX sink's reply
+                // deadline — its reply degrades to unknown parity while the command still
+                // fires later. Fire-and-forget keeps the return channel responsive for
+                // back-to-back commands.
                 if (_deferredExecute != null)
                 {
-                    _vaProxy.Command.Execute(_deferredExecute, true, true);
+                    _vaProxy.Command.Execute(_deferredExecute, false, true);
                     _deferredExecute = null;
                 }
             }

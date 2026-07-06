@@ -53,6 +53,16 @@ VoiceAttack plugin GUID, Apps\VAIVOX folder, profile name, and %LOCALAPPDATA%\VA
 directory. Do not run both STT servers at the same time yet; the localhost ports are still
 shared.
 
+Upgrading from WhisperAttack
+----------------------------
+
+VAIVOX does not read the WhisperAttack data directory. To keep your custom vocabulary,
+copy fuzzy_words.txt and word_mappings.txt from %LOCALAPPDATA%\WhisperAttack into
+%LOCALAPPDATA%\VAIVOX, then start (or restart) VAIVOX — it migrates them into its new
+vocabulary format automatically at startup (idempotent, never duplicates). Your old
+settings.cfg can be copied the same way; unknown or renamed keys are ignored, so review
+the shipped settings.cfg for the current names.
+
 Configuration files
 -------------------
 
