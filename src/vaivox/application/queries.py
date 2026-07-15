@@ -133,6 +133,18 @@ class DryRunReconcile:
                     reason_code=resolution.reason_code,
                     reason=resolution.reason,
                     menu_path=target.menu_path if isinstance(target, VaicomF10Action) else (),
+                    intent=(
+                        None
+                        if surface is None or surface.semantics is None
+                        else surface.semantics.intent.value
+                    ),
+                    agency=(
+                        None
+                        if surface is None
+                        or surface.semantics is None
+                        or surface.semantics.agency is None
+                        else surface.semantics.agency.value
+                    ),
                 )
             ),
         )

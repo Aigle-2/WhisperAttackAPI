@@ -70,6 +70,8 @@ def test_recent_round_trips_sink_records(tmp_path) -> None:
                 target_kind="voiceattack",
                 matched_alias="Texaco request rejoin",
                 score=100.0,
+                intent="check_in",
+                agency="departure",
             ),
             dispatch=DispatchOutcome(
                 target_kind="voiceattack",
@@ -95,6 +97,8 @@ def test_recent_round_trips_sink_records(tmp_path) -> None:
         target_kind="voiceattack",
         matched_alias="Texaco request rejoin",
         score=100.0,
+        intent="check_in",
+        agency="departure",
     )
     assert outcome.dispatch == DispatchOutcome(
         target_kind="voiceattack",

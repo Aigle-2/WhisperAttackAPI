@@ -15,7 +15,13 @@ from vaivox.application.queries import (
     DryRunReconcile,
     ListRecentReconciliations,
 )
-from vaivox.domain.commands.model import CommandSurface, VaicomF10Action
+from vaivox.domain.commands.model import (
+    CommandIntent,
+    CommandSemantics,
+    CommandSurface,
+    RadioAgency,
+    VaicomF10Action,
+)
 from vaivox.domain.commands.resolver import CommandSurfaceResolver
 from vaivox.domain.telemetry.model import MatchOutcome, ReconciliationOutcome, SnapSummary
 from vaivox.domain.vocabulary.model import (
@@ -90,6 +96,7 @@ def test_dry_run_adds_surface_alias_path_and_reason_diagnostics():
             action_index=4,
             menu_path=("AI ATC", "Ground"),
         ),
+        semantics=CommandSemantics(CommandIntent.ENGINE_START, RadioAgency.GROUND),
     )
     query = DryRunReconcile(FakeReconciliationVocabulary(), CommandSurfaceResolver([surface]))
 
@@ -97,8 +104,10 @@ def test_dry_run_adds_surface_alias_path_and_reason_diagnostics():
 
     assert result.resolution is not None
     assert result.resolution.decision == "resolved"
-    assert result.resolution.matched_alias == "Request To Start Engines"
+    assert result.resolution.matched_alias == "request engine start"
     assert result.resolution.menu_path == ("AI ATC", "Ground")
+    assert result.resolution.intent == "engine_start"
+    assert result.resolution.agency == "ground"
 
 
 # -- ListRecentReconciliations --------------------------------------------------------

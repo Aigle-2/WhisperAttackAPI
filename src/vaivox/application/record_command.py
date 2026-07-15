@@ -523,6 +523,14 @@ def _resolution_summary(
             and isinstance(resolution.surface.dispatch_target, VaicomF10Action)
             else ()
         ),
+        intent=(
+            None if surface is None or surface.semantics is None else surface.semantics.intent.value
+        ),
+        agency=(
+            None
+            if surface is None or surface.semantics is None or surface.semantics.agency is None
+            else surface.semantics.agency.value
+        ),
     )
 
 

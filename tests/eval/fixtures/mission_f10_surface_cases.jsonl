@@ -6,6 +6,10 @@
 {"raw_stt": "Ground Uzi 61 request to start engines", "expected_label": "Request Engine Start", "tags": ["mission_f10", "ai_atc", "semantic_alias"]}
 {"raw_stt": "Nellis Ground Lion three one request taxi for takeoff", "expected_label": "Request Taxi to Runway", "tags": ["mission_f10", "ai_atc", "real_operator", "semantic_alias"]}
 {"raw_stt": "Requesting takeoff clearance", "expected_label": "Request Takeoff", "tags": ["mission_f10", "ai_atc", "semantic_alias"]}
+{"raw_stt": "Nellis Ground Lion 5 request taxi", "expected_label": "Request Taxi to Runway", "tags": ["mission_f10", "ai_atc", "real_operator", "intent"]}
+{"raw_stt": "Nellis Tower Lion 5 ready for takeoff", "expected_label": "Request Takeoff", "tags": ["mission_f10", "ai_atc", "real_operator", "intent"]}
+{"raw_stt": "Nellis Departure Lion 5 airborne passing 2000", "expected_label": "Check in", "tags": ["mission_f10", "ai_atc", "real_operator", "intent"]}
+{"raw_stt": "Nellis Tower say again", "expected_label": "Repeat last transmission", "tags": ["mission_f10", "ai_atc", "real_operator", "intent"]}
 {"raw_stt": "Set callsign digit six", "expected_label": "6", "tags": ["mission_f10", "ai_atc", "anchored_callsign", "numeric_distractors"]}
 {"raw_stt": "Sets callsign Chaos", "expected_label": "Chaos", "tags": ["mission_f10", "ai_atc", "real_operator", "anchored_callsign", "stt_inflection"]}
 {"raw_stt": "Yup", "expected_label": "Yup", "tags": ["mission_f10", "ai_atc", "single_token_reply"]}

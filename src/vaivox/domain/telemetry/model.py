@@ -75,6 +75,8 @@ class CommandResolutionSummary:
         target_kind: The dispatch target kind associated with the surface.
         matched_alias: The alias/label that scored best.
         score: The resolver score (0-100).
+        intent: The mission-agnostic ATC intent attached to the surface, when classified.
+        agency: The controller context attached to the surface, when classified.
     """
 
     decision: str
@@ -87,6 +89,8 @@ class CommandResolutionSummary:
     reason_code: str | None = None
     reason: str | None = None
     menu_path: tuple[str, ...] = ()
+    intent: str | None = None
+    agency: str | None = None
 
 
 @dataclass(frozen=True)

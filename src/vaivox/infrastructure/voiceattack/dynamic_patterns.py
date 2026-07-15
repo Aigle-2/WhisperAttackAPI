@@ -426,6 +426,7 @@ def _completion_match(
     output: list[str] = []
     consumed_bag: dict[str, int] = {}
     matched = 0
+    matched_textual = 0
     defaulted = 0
     number_index = 0
     index = 0
@@ -436,6 +437,7 @@ def _completion_match(
                 return None
             output.append(element.text)
             matched += len(element.tokens)
+            matched_textual += len(element.tokens)
             index += 1
             continue
 
@@ -460,10 +462,13 @@ def _completion_match(
             defaulted += 1
         else:
             matched += len(choice.tokens)
+            matched_textual += len(choice.tokens)
         output.append(choice.text)
         index += 1
 
     if number_index < len(number_tokens):
+        return None
+    if matched_textual == 0:
         return None
     unmatched = _unmatched_tokens(input_bag, consumed_bag)
     return " ".join(output), matched, defaulted, unmatched

@@ -594,7 +594,13 @@ def build_command_surface_resolver(
             "snap_margin", DEFAULT_MARGIN, min_value=0.0, max_value=100.0
         )
         return VoiceAttackDynamicCommandMatcher(
-            CommandSurfaceResolver(index, high=high, low=low, margin=margin),
+            CommandSurfaceResolver(
+                index,
+                high=high,
+                low=low,
+                margin=margin,
+                intent_matching=config.get_bool_setting("mission_intent_matching_enabled", True),
+            ),
             get_current_aircraft,
         )
 

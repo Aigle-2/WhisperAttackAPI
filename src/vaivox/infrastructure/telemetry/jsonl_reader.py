@@ -175,6 +175,8 @@ def _resolution_from_record(record: object) -> CommandResolutionSummary | None:
         reason_code=_optional_str(record.get("reason_code")),
         reason=_optional_str(record.get("reason")),
         menu_path=_string_tuple(record.get("menu_path")),
+        intent=_optional_str(record.get("intent")),
+        agency=_optional_str(record.get("agency")),
     )
 
 
