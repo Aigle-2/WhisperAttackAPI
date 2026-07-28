@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import re
 from pathlib import Path
+from threading import Event
 
 import pytest
 
@@ -116,6 +117,31 @@ def test_install_then_idempotent_no_churn(tmp_path: Path) -> None:
     assert installer.ensure_installed() == "already current"
     assert panel.read_text(encoding="utf-8") == after_first  # second run does not rewrite
     assert "-- stock panel" in after_first  # stock content preserved
+
+
+def test_monitor_reinstalls_hook_removed_by_a_late_vaicom_rewrite(tmp_path: Path) -> None:
+    """Real regression: VAICOM rewrote the panel seconds after VAIVOX startup."""
+    panel = _panel(tmp_path)
+    installer = DcsHookInstaller(panel, 33493)
+    stop = Event()
+    results: list[str] = []
+    vaicom_rewrite = _STOCK + "\n-- VAICOM PRO server-side script\nbase.vaicom = {}\n"
+
+    def on_result(result: str) -> None:
+        results.append(result)
+        if len(results) == 1:
+            # Simulate VAICOM regenerating the panel after VAIVOX's initial install.
+            panel.write_text(vaicom_rewrite, encoding="utf-8")
+        else:
+            stop.set()
+
+    installer.monitor(stop, on_result, interval_seconds=0.001)
+
+    text = panel.read_text(encoding="utf-8")
+    assert results == ["installed", "installed"]
+    assert "-- VAICOM PRO server-side script" in text
+    assert text.count("VAIVOX_F10_HOOK") == 2
+    assert text.rfind("VAIVOX_F10_HOOK") > text.rfind("base.vaicom")
 
 
 def test_non_utf8_panel_is_never_rewritten(

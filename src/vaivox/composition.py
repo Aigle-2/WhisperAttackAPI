@@ -129,7 +129,7 @@ class WiredApp:
         menu_listener: The live F10 menu UDP listener (ADR-0012), or ``None`` when the live
             menu is disabled. The entry point starts it on a daemon thread.
         hook_installer: The DCS panel hook self-healer (ADR-0012), or ``None`` when no DCS
-            install is configured/found. The entry point runs it once at startup.
+            install is configured/found. The entry point monitors it on a daemon thread.
     """
 
     control_server: ControlSocketServer

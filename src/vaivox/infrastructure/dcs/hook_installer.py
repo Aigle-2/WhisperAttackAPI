@@ -7,10 +7,11 @@ the panel's lexical ``data.menuOther`` tree (the same source VAICOM exports as `
 on a throttled GUI callback and broadcasts current labels, submenu paths, and action indices
 to VAIVOX's listener (:mod:`~vaivox.infrastructure.dcs.menu_listener`).
 
-DCS overwrites this stock panel on a game update, and VAICOM rewrites it on launch, so the
-block is **marker-guarded and re-applied on every VAIVOX startup**: :meth:`ensure_installed`
-is idempotent (no write when already current) and strips any older block before appending the
-current one — the user installs nothing manually after first setup.
+DCS overwrites this stock panel on a game update, and VAICOM can rewrite it after VAIVOX has
+already started, so the block is **marker-guarded and continuously self-healed**:
+:meth:`ensure_installed` is idempotent (no write when already current), while
+:meth:`DcsHookInstaller.monitor` catches late rewrites and appends the current block again.
+The user installs nothing manually after first setup.
 """
 
 from __future__ import annotations
@@ -18,7 +19,9 @@ from __future__ import annotations
 import logging
 import re
 import subprocess
+from collections.abc import Callable
 from pathlib import Path
+from threading import Event
 
 from vaivox.infrastructure.dcs.menu_listener import DEFAULT_MENU_PORT
 
@@ -52,6 +55,11 @@ _HEARTBEAT_SECONDS = 5
 #: by ``sock:send`` silently, so the hook sends the overflow marker instead (never a
 #: truncated snapshot).
 _MAX_DATAGRAM_BYTES = 65000
+
+#: How often the monitor checks that VAICOM/DCS has not rewritten the panel after VAIVOX
+#: started. VAICOM may refresh the file several seconds after its own startup, so a one-shot
+#: startup repair is not sufficient.
+DEFAULT_HOOK_MONITOR_INTERVAL_SECONDS = 2.0
 
 #: Matches any deployed VAIVOX block (any version) plus the blank lines before it, so a stale
 #: or older-version block is removed cleanly before the current one is appended.
@@ -382,6 +390,46 @@ class DcsHookInstaller:
         except OSError as error:
             return f"error: {error}"
         return "updated" if had_block else "installed"
+
+    def monitor(
+        self,
+        stop_event: Event,
+        on_result: Callable[[str], None],
+        interval_seconds: float = DEFAULT_HOOK_MONITOR_INTERVAL_SECONDS,
+    ) -> None:
+        """Continuously self-heal rewrites that happen after VAIVOX startup.
+
+        VAICOM can regenerate ``RadioCommandDialogsPanel.lua`` when DCS starts, several
+        seconds after VAIVOX's initial repair. That late rewrite removes the hook and leaves
+        the runtime listener with an empty, non-heartbeating snapshot. Polling is deliberately
+        dependency-free and cheap; :meth:`ensure_installed` remains idempotent and performs no
+        write while the deployed block is current.
+
+        The callback receives the initial result, every effective reinstall, and other result
+        transitions. Consecutive identical errors are suppressed, while repeated
+        ``"installed"``/``"updated"`` results are always reported because each represents a
+        distinct external rewrite.
+
+        Args:
+            stop_event: Application shutdown event; waiting on it makes the loop interruptible.
+            on_result: Callback used by the UI to report installs, errors, and restart warnings.
+            interval_seconds: Delay between checks. Values below zero are treated as zero.
+        """
+        previous: str | None = None
+        first = True
+        interval = max(0.0, interval_seconds)
+        while not stop_event.is_set():
+            try:
+                result = self.ensure_installed()
+            except Exception as error:  # pragma: no cover - defensive adapter boundary
+                _LOGGER.exception("Unexpected DCS F10 hook monitor failure.")
+                result = f"error: {error}"
+            if first or result in ("installed", "updated") or result != previous:
+                on_result(result)
+            first = False
+            previous = result
+            if stop_event.wait(interval):
+                break
 
     def _ensure_backup(self, original_bytes: bytes) -> str | None:
         """Write the one-shot pre-rewrite backup; return an error reason or ``None``.

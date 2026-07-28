@@ -89,7 +89,8 @@ class VaivoxApp:
         self.palette = palette
 
         custom_font = font.Font(family="GG Sans", size=11)
-        style = Style()
+        style_factory = cast(Any, Style)
+        style = style_factory()
         self._configure_window_styles(style, custom_font, palette)
         self.window.configure(background=palette["background"])
         self.window.minsize(940, 620)
@@ -284,7 +285,7 @@ class VaivoxApp:
             self._vocabulary_refresh_lock.release()
 
     def _install_dcs_hook(self) -> None:
-        """Self-heal the DCS F10 menu hook off the UI thread (ADR-0012); best effort."""
+        """Monitor and self-heal the DCS F10 hook off the UI thread (ADR-0012)."""
         if self.hook_installer is None:
             self.writer.report(
                 "DCS F10 live menu: no DCS install found (set dcs_install_dir)",
@@ -292,11 +293,13 @@ class VaivoxApp:
             )
             return
         try:
-            result = self.hook_installer.ensure_installed()
+            self.hook_installer.monitor(self.exit_event, self._report_dcs_hook_result)
         except Exception:
-            _LOGGER.exception("DCS F10 hook install failed.")
-            self.writer.report("DCS F10 hook install failed (see log)", StatusLevel.WARNING)
-            return
+            _LOGGER.exception("DCS F10 hook monitor failed.")
+            self.writer.report("DCS F10 hook monitor failed (see log)", StatusLevel.WARNING)
+
+    def _report_dcs_hook_result(self, result: str) -> None:
+        """Report one initial or changed hook-monitor result."""
         _LOGGER.info("DCS F10 hook: %s", result)
         if result in ("installed", "updated"):
             if is_dcs_running():

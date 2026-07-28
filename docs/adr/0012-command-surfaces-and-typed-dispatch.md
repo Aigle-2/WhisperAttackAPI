@@ -220,3 +220,6 @@ composite name+digits (`Chaos 1-1`), and duplicate live labels remain fail-close
     VAIVOX restart to reacquire the current DCS session without restoring persisted handles.
 18. [x] Resolve exact anchored `Set call sign|callsign <label>` phrases to a unique live
     F10 callsign surface without reopening generic single-token embedded matching.
+19. [x] Continuously monitor the installed panel hook after startup, because VAICOM may
+    regenerate `RadioCommandDialogsPanel.lua` several seconds later and remove a one-shot
+    VAIVOX injection. Reinstall idempotently and retain the DCS-restart safety alert.
