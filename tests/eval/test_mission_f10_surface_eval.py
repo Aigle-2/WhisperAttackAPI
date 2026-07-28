@@ -13,6 +13,7 @@ from vaivox.domain.commands.model import (
     CommandSurface,
     VaicomF10Action,
 )
+from vaivox.domain.commands.radio_intents import classify_live_surface
 from vaivox.domain.commands.resolver import CommandSurfaceResolver
 from vaivox.domain.reconciliation.pipeline import reconcile
 
@@ -54,6 +55,13 @@ def _load_live_menu() -> list[CommandSurface]:
         .splitlines()
         if line.strip() and not line.lstrip().startswith("#")
     ]
+    paths = {
+        "Request Engine Start": ("AI_ATC", "Nellis AFB", "Ground"),
+        "Request Taxi to Runway": ("AI_ATC", "Nellis AFB", "Ground"),
+        "Request Takeoff": ("AI_ATC", "Nellis AFB", "Tower"),
+        "Check in": ("AI_ATC", "Nellis AFB", "Departure"),
+        "Repeat last transmission": ("AI_ATC", "Nellis AFB", "Other Agency"),
+    }
     return [
         CommandSurface(
             id=f"mission_f10:{index}",
@@ -66,8 +74,10 @@ def _load_live_menu() -> list[CommandSurface]:
                 label=label,
                 command_id=20_000 + index,
                 action_index=index,
+                menu_path=paths.get(label, ()),
             ),
             semantic_aliases=_SEMANTIC_ALIASES.get(label, ()),
+            semantics=classify_live_surface(label, paths.get(label, ())),
         )
         for index, label in enumerate(labels)
     ]

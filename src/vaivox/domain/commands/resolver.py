@@ -22,6 +22,7 @@ from vaivox.domain.commands.model import (
     VaicomF10Action,
     VoiceAttackCommand,
 )
+from vaivox.domain.commands.radio_intents import parse_radio_intent, semantic_candidates
 from vaivox.domain.reconciliation.snapper import DEFAULT_HIGH, DEFAULT_LOW, DEFAULT_MARGIN
 
 # ``\w`` keeps the underscore, but STT never produces one, so a mission menu label
@@ -81,12 +82,14 @@ class CommandSurfaceResolver:
         high: float = DEFAULT_HIGH,
         low: float = DEFAULT_LOW,
         margin: float = DEFAULT_MARGIN,
+        intent_matching: bool = True,
     ) -> None:
         """Freeze the surface index and resolution thresholds."""
         self._surfaces = tuple(surfaces)
         self._high = high
         self._low = low
         self._margin = margin
+        self._intent_matching = intent_matching
 
     @property
     def surfaces(self) -> tuple[CommandSurface, ...]:
@@ -152,6 +155,10 @@ class CommandSurfaceResolver:
         if callsign:
             return self._resolve_exact(callsign)
 
+        semantic = self._semantic_match(query)
+        if semantic is not None:
+            return semantic
+
         embedded = self._embedded_label_matches(query)
         if embedded:
             return self._resolve_embedded(embedded, query)
@@ -196,6 +203,44 @@ class CommandSurfaceResolver:
             matched_alias=best_overall.matched_alias,
             score=best_overall.score,
         )
+
+    def _semantic_match(self, query: str) -> CommandResolution | None:
+        """Resolve a deterministic ATC intent against compatible live F10 surfaces."""
+        if not self._intent_matching:
+            return None
+        intent = parse_radio_intent(query)
+        if intent is None:
+            return None
+        candidates = semantic_candidates(intent, self._surfaces)
+        if not candidates:
+            same_intent = [
+                surface
+                for surface in self._surfaces
+                if isinstance(surface.dispatch_target, VaicomF10Action)
+                and surface.semantics is not None
+                and surface.semantics.intent is intent.intent
+            ]
+            if same_intent:
+                return CommandResolution(
+                    CommandResolutionDecision.ABSTAINED,
+                    surface=same_intent[0],
+                    matched_alias=intent.matched_pattern,
+                    score=100.0,
+                    reason_code="radio_intent_context_mismatch",
+                    reason=("the parsed radio agency does not match a compatible live F10 action"),
+                )
+            return None
+        best = _SurfaceScore(candidates[0], intent.matched_pattern, 100.0)
+        if len({surface.id for surface in candidates}) > 1:
+            return CommandResolution(
+                CommandResolutionDecision.ABSTAINED,
+                surface=best.surface,
+                matched_alias=best.matched_alias,
+                score=best.score,
+                reason_code="ambiguous_radio_intent",
+                reason="multiple live F10 actions match the parsed radio intent",
+            )
+        return _resolved_or_rejected(best)
 
     def _exact_matches(self, query: str) -> list[_SurfaceScore]:
         matches: list[_SurfaceScore] = []

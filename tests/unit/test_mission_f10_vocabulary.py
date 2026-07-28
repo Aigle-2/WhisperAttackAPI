@@ -425,19 +425,22 @@ def test_live_path_and_local_vaicom_aliases_build_an_active_surface(tmp_path) ->
         "Engine Start",
         "Request To Start Engines",
         "Requesting Start",
+        "Start",
     )
     assert isinstance(target, VaicomF10Action)
     assert target.action_index == 12
     assert target.menu_path == ("AI ATC", "Ground")
     assert "Request To Start Engines" in snapshot.phrases
     assert "Request Engine Start — live (AI ATC / Ground)" in snapshot.display_phrases
+    assert "  Pattern: airborne passing <altitude>" not in snapshot.display_phrases
+    assert "  Pattern: request engine start" in snapshot.display_phrases
 
     resolution = CommandSurfaceResolver(snapshot.surfaces).resolve(
         "Ground Uzi 6-1 request to start engines"
     )
 
     assert resolution.decision is CommandResolutionDecision.RESOLVED
-    assert resolution.matched_alias == "Request To Start Engines"
+    assert resolution.matched_alias == "request engine start"
 
 
 def test_builtin_ai_atc_taxi_alias_resolves_against_the_live_surface(tmp_path) -> None:
@@ -458,9 +461,17 @@ def test_builtin_ai_atc_taxi_alias_resolves_against_the_live_surface(tmp_path) -
     [surface] = snapshot.surfaces
 
     assert surface.semantic_aliases == (
+        "Request Taxi",
+        "Taxi",
+        "Taxi Takeoff",
+        "Taxi for Takeoff",
         "Request Taxi for Takeoff",
         "Request Taxi for Departure",
         "Request Taxi Clearance",
+        "Requesting Taxi Clearance",
+        "Requesting Taxi to Active",
+        "Taxi to Active",
+        "Taxi with the numbers",
     )
     assert "Request Taxi for Takeoff" in snapshot.phrases
 
@@ -471,7 +482,7 @@ def test_builtin_ai_atc_taxi_alias_resolves_against_the_live_surface(tmp_path) -
     assert resolution.decision is CommandResolutionDecision.RESOLVED
     assert resolution.surface is not None
     assert resolution.surface.label == "Request Taxi to Runway"
-    assert resolution.matched_alias == "Request Taxi for Takeoff"
+    assert resolution.matched_alias == "request taxi"
 
 
 def test_inactive_dynamic_alias_is_rejected_instead_of_falling_through(tmp_path) -> None:

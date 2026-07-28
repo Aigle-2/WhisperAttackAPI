@@ -18,6 +18,60 @@ class DispatchTargetKind(StrEnum):
     VAICOM_F10_ACTION = "vaicom_f10_action"
 
 
+class CommandIntent(StrEnum):
+    """Mission-agnostic meaning assigned to a live radio-menu action."""
+
+    CLEARANCE_ROUTE = "clearance_route"
+    SQUAWK = "squawk"
+    ENGINE_START = "engine_start"
+    TAXI_RUNWAY = "taxi_runway"
+    TAXI_PARKING = "taxi_parking"
+    HOLD_SHORT = "hold_short"
+    TAKEOFF = "takeoff"
+    RUNWAY_CROSSING = "runway_crossing"
+    CLIMB = "climb"
+    CHECK_IN = "check_in"
+    CHECK_OUT = "check_out"
+    REPORT_POSITION = "report_position"
+    VECTOR = "vector"
+    APPROACH_RECOVERY = "approach_recovery"
+    PATTERN_ENTRY = "pattern_entry"
+    LANDING_OPTION = "landing_option"
+    TRAFFIC_VISUAL = "traffic_visual"
+    RUNWAY_VISUAL = "runway_visual"
+    NO_JOY = "no_joy"
+    MISSED_APPROACH = "missed_approach"
+    REPEAT = "repeat"
+    IFR_STATUS = "ifr_status"
+    RTB = "rtb"
+    RANGE_ENTRY = "range_entry"
+    RANGE_EXIT = "range_exit"
+    WINDS = "winds"
+    FLASH = "flash"
+
+
+class RadioAgency(StrEnum):
+    """Controller context extracted from speech and the live F10 menu path."""
+
+    CLEARANCE = "clearance"
+    GROUND = "ground"
+    TOWER = "tower"
+    DEPARTURE = "departure"
+    APPROACH = "approach"
+    GCA = "gca"
+    RANGE = "range"
+    NATCF_SALLY = "natcf_sally"
+    NATCF_LEE = "natcf_lee"
+
+
+@dataclass(frozen=True)
+class CommandSemantics:
+    """Intent and controller context attached to a command surface."""
+
+    intent: CommandIntent
+    agency: RadioAgency | None = None
+
+
 @dataclass(frozen=True)
 class VoiceAttackCommand:
     """A static VoiceAttack command dispatched by exact command name."""
@@ -86,6 +140,8 @@ class CommandSurface:
     scope: str
     dispatch_target: DispatchTarget
     semantic_aliases: tuple[str, ...] = ()
+    semantics: CommandSemantics | None = None
+    spoken_templates: tuple[str, ...] = ()
     available: bool = True
     unavailable_reason: str | None = None
 

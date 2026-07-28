@@ -91,14 +91,19 @@ example uses **Aspen 1‑1**.
 
 ## VAIVOX resolution behavior
 
-VAIVOX accepts the full call; it does not require speaking only the final menu label. It
-loads the user's local VAICOM `Export/keywords.html` and joins each exact `Action ...`
-identifier to its spoken aliases, with a small set of conservative AI_ATC aliases for common
-labels such as `Request Taxi to Runway` (`request taxi for takeoff`). It then matches an
-exact, contiguous multi-token label or trusted alias inside the reconciled phrase, so a call
-ending in `IFR DREAM 7` selects `DREAM 7` even when the live menu also contains numeric
-entries such as `1`, `6`, and `7`. A single-token menu item is intentionally selectable only
-as the complete spoken command, preventing incidental callsign digits from dispatching it.
+VAIVOX accepts the full call; it does not require speaking only the final menu label. Every
+live F10 leaf is classified from its label and path into a mission-agnostic English ATC
+intent plus controller context. The reconciled call is parsed into the same representation,
+so `Nellis Tower Lion Five ready for takeoff` can select the unique live `Request Takeoff`
+surface and `Departure Lion Five airborne passing 2000` can select `Check in`. No `.miz` is
+read or imported. The open AI_ATC phrase pack contains linguistic aliases/templates only;
+the live DCS menu remains the sole source of executable action indices.
+
+VAIVOX also loads the user's local VAICOM `Export/keywords.html` aliases and retains exact,
+contiguous multi-token label matching. A call ending in `IFR DREAM 7` therefore selects
+`DREAM 7` even when the live menu also contains numeric entries such as `1`, `6`, and `7`.
+A single-token menu item is intentionally selectable only as a complete command or through
+a unique agency-qualified intent, preventing incidental callsign digits from dispatching it.
 The explicit forms `Set call sign <CALLSIGN>` and `Set callsign <CALLSIGN>` (including the
 common STT inflection `Sets callsign`) are the safe
 exception: they select a unique exact live label, so `Set call sign Chaos` fires `Chaos`,
@@ -112,6 +117,10 @@ separate callbacks can overwrite the requested prefix.
 Only the settled, path-aware live DCS menu is executable. Log-only entries remain visible as
 unavailable diagnostics; an inactive or ambiguous action is rejected rather than routed to
 a similarly named VoiceAttack command.
+
+The **Commands → F10** tab shows both literal aliases (`Say:`) and dynamic forms
+(`Pattern:`, for example `airborne passing <altitude>`). Set
+`mission_intent_matching_enabled=false` to restore the prior exact/alias/fuzzy-only resolver.
 
 ## Known quirks (this example mission's script)
 

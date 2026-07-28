@@ -47,6 +47,13 @@ Model recognized commands as **command surfaces** with typed dispatch targets, a
 dispatch each target through the transport that actually executes it.
 
 - `CommandSurface` carries a human label, aliases, source, scope, and a typed target.
+- Live mission surfaces may additionally carry a mission-agnostic `CommandSemantics`
+  (`CommandIntent` + `RadioAgency`). A deterministic English radio parser resolves that
+  semantic phase after exact/callsign matching and before embedded/fuzzy matching. It only
+  selects a unique compatible live F10 surface; ambiguity and inactive surfaces fail closed.
+- Semantic classification is built from the current menu label/path. The optional open
+  AI_ATC enrichment supplies aliases and display templates but no `ActionIndex`, and VAIVOX
+  never reads or executes a mission `.miz` to obtain phraseology.
 - `VoiceAttackCommand(command_name)` targets a static VoiceAttack command. It dispatches
   through `CommandSink` (exact-name `Command.Exists`/`Execute` + the return channel,
   ADR-0006).

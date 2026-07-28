@@ -673,7 +673,15 @@ def build_matching(
         return MatchingGeneration(
             snapper=PhraseSnapper(index, high=high, low=low, margin=margin),
             resolver=VoiceAttackDynamicCommandMatcher(
-                CommandSurfaceResolver(surfaces, high=high, low=low, margin=margin),
+                CommandSurfaceResolver(
+                    surfaces,
+                    high=high,
+                    low=low,
+                    margin=margin,
+                    intent_matching=config.get_bool_setting(
+                        "mission_intent_matching_enabled", True
+                    ),
+                ),
                 get_current_aircraft,
             ),
         )

@@ -141,6 +141,65 @@ def test_dynamic_pattern_matching_is_generic_for_other_numeric_ranges() -> None:
     assert resolution.surface.dispatch_target.command_name == "Radar Focus Target 12"
 
 
+def test_all_slot_pattern_requires_textual_evidence_before_defaulting() -> None:
+    matcher = VoiceAttackDynamicCommandMatcher(
+        CommandSurfaceResolver(
+            [
+                _surface(
+                    "[WSO; Wizzo; Boots;] [Push; Select] [Comm; Radio] [Channel] [1..18]",
+                    scope="F-4E",
+                )
+            ]
+        ),
+        lambda: "F-4E-45MC",
+    )
+
+    resolution = matcher.resolve("Nellis Ground, Chaos Three. Request engine start")
+
+    assert resolution.decision is not CommandResolutionDecision.RESOLVED
+
+
+def test_all_slot_pattern_never_defaults_an_unspoken_required_slot() -> None:
+    # The structural phase requires every slot value to be spoken (never defaulted):
+    # "radio channel three" omits the required [Push; Select] slot, so it must fall
+    # through instead of fabricating "Push Radio Channel 3".
+    matcher = VoiceAttackDynamicCommandMatcher(
+        CommandSurfaceResolver(
+            [
+                _surface(
+                    "[WSO; Wizzo; Boots;] [Push; Select] [Comm; Radio] [Channel] [1..18]",
+                    scope="F-4E",
+                )
+            ]
+        ),
+        lambda: "F-4E-45MC",
+    )
+
+    resolution = matcher.resolve("radio channel three")
+
+    assert resolution.decision is not CommandResolutionDecision.RESOLVED
+
+
+def test_all_slot_pattern_resolves_when_every_slot_is_spoken() -> None:
+    matcher = VoiceAttackDynamicCommandMatcher(
+        CommandSurfaceResolver(
+            [
+                _surface(
+                    "[WSO; Wizzo; Boots;] [Push; Select] [Comm; Radio] [Channel] [1..18]",
+                    scope="F-4E",
+                )
+            ]
+        ),
+        lambda: "F-4E-45MC",
+    )
+
+    resolution = matcher.resolve("push radio channel three")
+
+    assert resolution.decision is CommandResolutionDecision.RESOLVED
+    assert resolution.surface is not None
+    assert resolution.surface.dispatch_target.command_name == "Push Radio Channel 3"
+
+
 def test_current_aircraft_scope_wins_over_a_global_dynamic_pattern() -> None:
     matcher = VoiceAttackDynamicCommandMatcher(
         CommandSurfaceResolver(

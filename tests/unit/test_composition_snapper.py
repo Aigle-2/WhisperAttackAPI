@@ -14,6 +14,8 @@ from vaivox.composition import (
     resolve_snap_thresholds,
     resolve_voiceattack_read_timeout,
 )
+from vaivox.domain.commands.model import CommandSurface, VaicomF10Action
+from vaivox.domain.commands.radio_intents import classify_live_surface
 from vaivox.domain.reconciliation.snapper import (
     DEFAULT_HIGH,
     DEFAULT_LOW,
@@ -163,6 +165,36 @@ def test_phrase_index_merge_keeps_permanent_and_mission_entries_distinct() -> No
         ["Texaco request rejoin", "Action CHECK IN"],
         ["Action CHECK IN", "Action FENCE OUT"],
     ) == ["Texaco request rejoin", "Action CHECK IN", "Action FENCE OUT"]
+
+
+def test_mission_intent_matching_kill_switch_is_wired_into_live_reloads(tmp_path) -> None:
+    app_dir = tmp_path / "app"
+    data_dir = tmp_path / "data"
+    app_dir.mkdir()
+    data_dir.mkdir()
+    (app_dir / "settings.cfg").write_text(
+        "mission_intent_matching_enabled=false\n",
+        encoding="utf-8",
+    )
+    config = VaivoxConfiguration(str(app_dir), str(data_dir))
+    resolver = build_matching(config, FakeRecorder(), UtteranceActivity(), FakeReporter())
+    path = ("AI_ATC", "Departure")
+    surface = CommandSurface(
+        id="mission:check-in",
+        label="Check in",
+        aliases=("Action Check in",),
+        source="mission_f10",
+        scope="mission",
+        dispatch_target=VaicomF10Action(
+            "Action Check in", "Check in", action_index=2, menu_path=path
+        ),
+        semantics=classify_live_surface("Check in", path),
+    )
+    resolver.reload([], [surface])
+
+    resolution = resolver.resolve("Departure Lion 5 airborne passing 2000")
+
+    assert resolution.decision != "resolved"
 
 
 def test_mission_keyterms_include_action_and_raw_menu_phrase() -> None:

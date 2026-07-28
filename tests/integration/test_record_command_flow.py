@@ -614,6 +614,38 @@ def test_dynamic_voiceattack_pattern_dispatches_concrete_profile_phrase():
     assert outcome.resolution.target_kind == "voiceattack"
 
 
+def test_dynamic_voiceattack_pattern_does_not_hijack_callsign_number():
+    command_sink = FakeCommandSink(MatchOutcome(matched=False, resolved_command=None))
+    pattern = "[WSO; Wizzo; Boots;] [Push; Select] [Comm; Radio] [Channel] [1..18]"
+    surface = CommandSurface(
+        id="voiceattack:comm-channel",
+        label=pattern,
+        aliases=(),
+        source="voiceattack",
+        scope="F-4E",
+        dispatch_target=VoiceAttackCommand(pattern),
+    )
+    matcher = VoiceAttackDynamicCommandMatcher(
+        CommandSurfaceResolver([surface]),
+        lambda: "F-4E-45MC",
+    )
+    use_case, _reporter, telemetry = _make_stop(
+        FakeRecorder(),
+        FakeSpeechToText(text="Nellis Ground, Chaos Three. Request engine start"),
+        command_sink=command_sink,
+        surface_matcher=matcher,
+        config=FakeConfig(fuzzy_words=[]),
+    )
+
+    use_case.execute()
+
+    assert command_sink.sent == ["Nellis Ground Chaos 3 Request engine start"]
+    outcome = telemetry.outcomes[0]
+    assert outcome.sent_text == "Nellis Ground Chaos 3 Request engine start"
+    assert outcome.resolution is not None
+    assert outcome.resolution.decision == "raw"
+
+
 def test_kneeboard_note_is_never_snapped():
     # Kneeboard notes are free text; the snapper must not touch them. Use a note that is
     # otherwise close to an index phrase, and no fuzzy words, so any change would be the

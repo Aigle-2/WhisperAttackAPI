@@ -27,7 +27,12 @@ from pathlib import Path
 
 from vaivox.application.ports import MissionVocabularyDiagnostics, MissionVocabularySnapshot
 from vaivox.domain.commands.model import CommandSurface, MissionMenuEntry, VaicomF10Action
+from vaivox.domain.commands.radio_intents import classify_live_surface
 from vaivox.infrastructure.vocabulary import vaicom_generator_core as generator
+from vaivox.infrastructure.vocabulary.ai_atc_phraseology import (
+    ai_atc_aliases,
+    spoken_templates,
+)
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -76,23 +81,6 @@ _F10_ACTIVITY_RE = re.compile(
     r"(?P<identifier>Action\s+[^\r\n]+)",
     re.IGNORECASE,
 )
-_BUILTIN_LABEL_ALIASES = {
-    "request engine start": (
-        "Engine Start",
-        "Request To Start Engines",
-        "Requesting Start",
-    ),
-    "request takeoff": (
-        "Ready at the Hold",
-        "Ready in turn",
-        "Requesting Takeoff Clearance",
-    ),
-    "request taxi to runway": (
-        "Request Taxi for Takeoff",
-        "Request Taxi for Departure",
-        "Request Taxi Clearance",
-    ),
-}
 
 
 @dataclass(frozen=True)
@@ -539,6 +527,7 @@ def _surface_from_item(
     unavailable_reason: str | None = None,
 ) -> CommandSurface:
     """Build a surface, copying only an explicitly supplied live dispatch index."""
+    semantics = classify_live_surface(item.label, menu_path)
     return CommandSurface(
         id=f"mission_f10:{_surface_key(item.identifier)}:{_surface_key('/'.join(menu_path))}",
         label=item.label,
@@ -553,6 +542,8 @@ def _surface_from_item(
             menu_path=menu_path,
         ),
         semantic_aliases=semantic_aliases,
+        semantics=semantics,
+        spoken_templates=spoken_templates(semantics),
         available=available,
         unavailable_reason=unavailable_reason,
     )
@@ -566,19 +557,9 @@ def _semantic_aliases(
     item: _F10Item,
     aliases: Mapping[str, tuple[str, ...]],
 ) -> tuple[str, ...]:
-    """Return local VAICOM aliases plus conservative built-ins for known F10 labels."""
-    phrases = (
-        *aliases.get(" ".join(item.identifier.split()).casefold(), ()),
-        *_BUILTIN_LABEL_ALIASES.get(" ".join(item.label.split()).casefold(), ()),
-    )
-    unique: list[str] = []
-    seen: set[str] = set()
-    for phrase in phrases:
-        key = " ".join(phrase.split()).casefold()
-        if key and key not in seen:
-            seen.add(key)
-            unique.append(phrase)
-    return tuple(unique)
+    """Return local VAICOM aliases plus open AI_ATC phraseology enrichment."""
+    local = aliases.get(" ".join(item.identifier.split()).casefold(), ())
+    return ai_atc_aliases(item.label, local)
 
 
 def _recognition_phrases(surfaces: Sequence[CommandSurface]) -> list[str]:
@@ -605,6 +586,7 @@ def _display_phrases(surfaces: Sequence[CommandSurface]) -> tuple[str, ...]:
             suffix = " — unavailable"
         rows.append(f"{surface.label}{suffix}")
         rows.extend(f"  Say: {alias}" for alias in surface.semantic_aliases)
+        rows.extend(f"  Pattern: {template}" for template in surface.spoken_templates)
     return tuple(rows)
 
 
