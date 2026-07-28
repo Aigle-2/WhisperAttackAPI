@@ -103,6 +103,82 @@ def test_activity_is_released_when_the_tracked_block_raises() -> None:
     assert activity.active is False  # a failed utterance never wedges the gate shut
 
 
+# --- the eager all-clear checkpoint (the production apply path) -------------------------
+
+
+def test_all_clear_checkpoint_applies_a_staged_swap_without_any_read() -> None:
+    # Production parity: the routing path only READS matching state while the gate is
+    # closed, so without the all-clear checkpoint a swap staged mid-utterance would stay
+    # pending forever. The announce observer proves the apply happened with no read.
+    activity = UtteranceActivity()
+    announced: list[int] = []
+    matching = ReloadableMatching(
+        OLD_INDEX,
+        (),
+        build=_build,
+        is_idle=lambda: not activity.active,
+        on_reload=announced.append,
+    )
+    activity.on_all_clear = matching.checkpoint
+
+    with activity.track():
+        assert matching.reload(NEW_INDEX, ()) is False  # in flight: staged
+
+    # The utterance finished: the checkpoint applied and announced — no read involved.
+    assert announced == [len(NEW_INDEX)]
+    assert matching.phrase_index == tuple(NEW_INDEX)
+
+
+def test_all_clear_fires_only_when_every_overlapping_utterance_finished() -> None:
+    activity = UtteranceActivity()
+    fired: list[bool] = []
+    activity.on_all_clear = lambda: fired.append(True)
+
+    with activity.track():
+        with activity.track():
+            pass
+        assert fired == []  # one utterance still in flight: not all-clear yet
+
+    assert fired == [True]
+
+
+def test_all_clear_callback_failure_never_breaks_the_tracked_flow() -> None:
+    activity = UtteranceActivity()
+
+    def exploding() -> None:
+        raise RuntimeError("checkpoint blew up")
+
+    activity.on_all_clear = exploding
+
+    with activity.track():
+        pass  # the failing callback must be swallowed, not raised into routing
+
+    assert activity.active is False
+
+
+def test_silent_rebuild_keeps_a_pending_reload_announce() -> None:
+    # A settings-save rebuild superseding a still-pending reload builds from the
+    # post-reload inputs, so the "Vocabulary refreshed" notice must survive the
+    # replacement instead of being silently swallowed.
+    busy = True
+    announced: list[int] = []
+    matching = ReloadableMatching(
+        OLD_INDEX,
+        (),
+        build=_build,
+        is_idle=lambda: not busy,
+        on_reload=announced.append,
+    )
+
+    assert matching.reload(NEW_INDEX, ()) is False  # staged with announce pending
+    assert matching.rebuild_current() is False  # silent rebuild replaces the pending slot
+    busy = False
+
+    assert matching.checkpoint() is True
+    assert announced == [len(NEW_INDEX)]  # the reload's notice still fired
+    assert matching.phrase_index == tuple(NEW_INDEX)
+
+
 # --- end to end: a reload landing mid-utterance ----------------------------------------
 
 
@@ -187,18 +263,24 @@ class EmptyRepository:
     def mark_used(self, ids: object, when: object) -> None:  # pragma: no cover
         raise AssertionError("nothing should be stamped")
 
+    def mutate(self, kind: object, mutator) -> None:
+        mutator(self.load(kind))  # nothing to persist in the empty fake
+
 
 def test_stop_and_reconcile_holds_the_matching_generation_stable_mid_utterance() -> None:
     # A reload triggered between recorder.stop() and routing must not change what this
     # utterance snaps against; it applies right after the utterance completes.
     activity = UtteranceActivity()
     recorder = GateRecorder()
+    announced: list[int] = []
     matching = ReloadableMatching(
         OLD_INDEX,
         (),
         build=_build,
         is_idle=lambda: not (recorder.is_recording or activity.active),
+        on_reload=announced.append,
     )
+    activity.on_all_clear = matching.checkpoint  # production wiring (composition root)
     stt = ReloadingSpeechToText("texaco request rejon", matching)
     dispatcher = RecordingDispatcher()
     use_case = StopAndReconcile(
@@ -223,7 +305,10 @@ def test_stop_and_reconcile_holds_the_matching_generation_stable_mid_utterance()
     # the OLD index — not sent raw against the new one.
     assert stt.reload_applied_immediately is False
     assert dispatcher.sent == ["Texaco request rejoin"]
-    # After the utterance, the staged generation is live.
+    # The all-clear checkpoint applied the staged generation the moment routing finished
+    # — proven by the announce, not by this test performing an idle read the routing
+    # path never does in production.
+    assert announced == [len(NEW_INDEX)]
     assert matching.phrase_index == tuple(NEW_INDEX)
 
 

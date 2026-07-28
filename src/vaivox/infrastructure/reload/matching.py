@@ -142,7 +142,10 @@ class ReloadableMatching:
             self._phrases = tuple(phrases)
             self._surfaces = tuple(surfaces)
             generation = self._build(self._phrases, self._surfaces)
-            return self._swap.request_swap(generation)
+            self._swap.stage(generation)
+        # Checkpoint (and therefore the announce observer) runs outside the state lock, so
+        # a reporting observer can never deadlock a concurrent reload/rebuild.
+        return self._swap.checkpoint()
 
     def rebuild_current(self) -> bool:
         """Rebuild the live generation with the current builder, without reload notice.
@@ -158,7 +161,23 @@ class ReloadableMatching:
         """
         with self._state_lock:
             generation = self._build(self._phrases, self._surfaces)
-            return self._swap.request_swap(generation, announce=False)
+            # Sticky announce inside the swap keeps a pending reload's "Vocabulary
+            # refreshed" notice alive if this silent rebuild supersedes it (the rebuilt
+            # generation is built from the post-reload inputs, so the notice stays true).
+            self._swap.stage(generation, announce=False)
+        return self._swap.checkpoint()
+
+    def checkpoint(self) -> bool:
+        """Apply a staged generation now if the idle gate is open.
+
+        The composition root wires this to the utterance tracker's all-clear moment, so
+        a generation staged mid-utterance goes live the instant routing finishes instead
+        of waiting for a read that the routing path only performs while busy.
+
+        Returns:
+            ``True`` if a staged generation was applied by this call.
+        """
+        return self._swap.checkpoint()
 
     def _announce(self, generation: MatchingGeneration) -> None:
         """Report a freshly-applied swap as a phrase count (ADR-0009 signalling)."""

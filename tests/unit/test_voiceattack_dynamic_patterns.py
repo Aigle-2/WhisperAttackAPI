@@ -233,6 +233,85 @@ def test_other_aircraft_specific_patterns_are_ignored_when_aircraft_is_known() -
     assert resolution.decision is not CommandResolutionDecision.RESOLVED
 
 
+def test_scope_list_containing_global_stays_dispatchable_for_other_aircraft() -> None:
+    # Scope tags must be stripped BEFORE the "global" comparison: a profile scope like
+    # "F-4E, global" keeps its global applicability instead of excluding every other
+    # airframe (the raw " global" tag used to survive as a bogus aircraft tag).
+    matcher = VoiceAttackDynamicCommandMatcher(
+        CommandSurfaceResolver(
+            [_surface("[Set;Select] TACAN [channel] [0..9] [0..9]", scope="F-4E, global")]
+        ),
+        lambda: "FA-18C_hornet",
+    )
+
+    resolution = matcher.resolve("set TACAN channel nine six")
+
+    assert resolution.decision is CommandResolutionDecision.RESOLVED
+    assert resolution.surface is not None
+    assert resolution.surface.dispatch_target.command_name == "Set TACAN channel 9 6"
+
+
+def test_scope_list_containing_global_still_prefers_the_matching_aircraft() -> None:
+    matcher = VoiceAttackDynamicCommandMatcher(
+        CommandSurfaceResolver(
+            [
+                _surface("Set TACAN [channel] [0..9] [0..9]"),
+                _surface("[Set; Select] TACAN [channel] [0..9] [0..9]", scope="F-4E, global"),
+            ]
+        ),
+        lambda: "F-4E-45MC",
+    )
+
+    resolution = matcher.resolve("Set TACAN channel 96")
+
+    assert resolution.decision is CommandResolutionDecision.RESOLVED
+    assert resolution.surface is not None
+    assert resolution.surface.scope == "F-4E, global"
+
+
+def test_mixed_bounds_numeric_run_fills_greedily_left_to_right() -> None:
+    # A run mixing a >9-bounded slot with a single-digit slot: "one two five" fills
+    # [1..20] [0..9] as 12, 5 (greedy longest prefix within each slot's bounds).
+    matcher = VoiceAttackDynamicCommandMatcher(
+        CommandSurfaceResolver([_surface("Waypoint [1..20] [0..9]")]),
+        lambda: None,
+    )
+
+    resolution = matcher.resolve("waypoint one two five")
+
+    assert resolution.decision is CommandResolutionDecision.RESOLVED
+    assert resolution.surface is not None
+    assert resolution.surface.dispatch_target.command_name == "Waypoint 12 5"
+
+
+def test_mixed_bounds_numeric_run_backtracks_to_fill_every_slot() -> None:
+    # Greedy would give the wide slot "12" and starve the required second slot; the
+    # fill must backtrack to 1, 2 instead of failing or defaulting.
+    matcher = VoiceAttackDynamicCommandMatcher(
+        CommandSurfaceResolver([_surface("Waypoint [1..20] [0..9]")]),
+        lambda: None,
+    )
+
+    resolution = matcher.resolve("waypoint one two")
+
+    assert resolution.decision is CommandResolutionDecision.RESOLVED
+    assert resolution.surface is not None
+    assert resolution.surface.dispatch_target.command_name == "Waypoint 1 2"
+
+
+def test_mixed_bounds_numeric_run_still_abstains_when_digits_cannot_fit() -> None:
+    # "two five five" cannot fill [1..20] [0..9] (25 overflows, and 2|5 leaves a
+    # digit unconsumed): abstain, never drop or default a spoken digit.
+    matcher = VoiceAttackDynamicCommandMatcher(
+        CommandSurfaceResolver([_surface("Waypoint [1..20] [0..9]")]),
+        lambda: None,
+    )
+
+    resolution = matcher.resolve("waypoint two five five")
+
+    assert resolution.decision is not CommandResolutionDecision.RESOLVED
+
+
 def test_bracketed_f10_label_is_never_captured_by_the_dynamic_matcher() -> None:
     # A mission-F10 menu item whose DCS label contains brackets (e.g. "SMOKE [RED]")
     # must never be treated as a VoiceAttack profile pattern — even when the current

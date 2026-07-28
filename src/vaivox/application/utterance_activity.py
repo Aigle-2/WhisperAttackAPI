@@ -9,14 +9,20 @@ so the routing use cases themselves mark the window.
 
 The composition root combines it with the recording flag into the swap predicate
 (``not (recorder.is_recording or activity.active)``), closing the gap between
-``recorder.stop()`` and the end of routing.
+``recorder.stop()`` and the end of routing. It also wires :attr:`UtteranceActivity.
+on_all_clear` to the matching checkpoint: the routing path only *reads* matching state
+while the gate is closed, so without an eager checkpoint at gate-open a swap staged
+mid-utterance would stay pending indefinitely.
 """
 
 from __future__ import annotations
 
-from collections.abc import Iterator
+import logging
+from collections.abc import Callable, Iterator
 from contextlib import contextmanager
 from threading import Lock
+
+_LOGGER = logging.getLogger(__name__)
 
 
 class UtteranceActivity:
@@ -25,12 +31,22 @@ class UtteranceActivity:
     A counter rather than a flag: the push-to-talk flow and the gated simulate action
     (ADR-0010) can overlap, and the gate must stay closed until *every* in-flight
     utterance has finished routing.
+
+    Attributes:
+        on_all_clear: Optional callback invoked (outside the internal lock) each time the
+            in-flight count returns to zero — the idle-gate-open moment. The composition
+            root points it at the matching checkpoint so a vocabulary swap staged during
+            an utterance applies the instant the utterance finishes (ADR-0009). A failing
+            callback is logged and swallowed: it must never break the routing flow.
     """
 
     def __init__(self) -> None:
         """Start with no utterance in flight."""
         self._lock = Lock()
         self._count = 0
+        # ``object`` return: callbacks like the matching checkpoint return a status the
+        # tracker deliberately ignores.
+        self.on_all_clear: Callable[[], object] | None = None
 
     @property
     def active(self) -> bool:
@@ -52,3 +68,16 @@ class UtteranceActivity:
         finally:
             with self._lock:
                 self._count -= 1
+                all_clear = self._count == 0
+            if all_clear:
+                self._notify_all_clear()
+
+    def _notify_all_clear(self) -> None:
+        """Fire the all-clear callback, shielding the routing flow from its failures."""
+        callback = self.on_all_clear
+        if callback is None:
+            return
+        try:
+            callback()
+        except Exception:
+            _LOGGER.exception("The utterance all-clear callback failed.")

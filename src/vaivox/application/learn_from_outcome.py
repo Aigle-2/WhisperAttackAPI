@@ -32,6 +32,7 @@ close-but-not-confident candidates), so learning fires when the outcome is ``mat
 from __future__ import annotations
 
 import logging
+from collections.abc import Sequence
 from datetime import timedelta
 from enum import Enum
 
@@ -41,7 +42,15 @@ from vaivox.domain.reconciliation.snapper import SnapDecision, SnapResult
 from vaivox.domain.telemetry.model import MatchOutcome
 from vaivox.domain.vocabulary.governor import VocabularyGovernor
 from vaivox.domain.vocabulary.learning import LearnedProposal, propose_from_near_miss
-from vaivox.domain.vocabulary.model import EvictionPolicy, VocabularyKind, VocabularyOrigin
+from vaivox.domain.vocabulary.model import (
+    EvictionPolicy,
+    GovernedEntry,
+    VocabularyEntry,
+    VocabularyKind,
+    VocabularyOrigin,
+    VocabularyPersistenceError,
+    normalized_key,
+)
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -121,6 +130,12 @@ class LearnFromOutcome:
         """
         try:
             return self._learn(result, snap, match)
+        except VocabularyPersistenceError as error:  # name the persistence failure explicitly
+            _LOGGER.warning(
+                "Vocabulary learning could not persist its write (dispatch unaffected): %s",
+                error,
+            )
+            return None
         except Exception as error:  # never fatal to dispatch (parity with the stamper)
             _LOGGER.warning("Vocabulary learning failed (dispatch unaffected): %s", error)
             return None
@@ -151,6 +166,22 @@ class LearnFromOutcome:
         if proposal is None:
             return None
 
+        # Cross-entry alias dedup (ADR-0006): one spoken alias must never map to two
+        # different terms. When the proposed alias already exists on ANY other entry
+        # (learned or curated), drop the proposal with a warning — the same discipline
+        # as the projection's curated-collision drop, applied before the write instead
+        # of silently letting last-in-file win at read time.
+        conflict = _alias_owner_elsewhere(proposal, existing_entries)
+        if conflict is not None:
+            _LOGGER.warning(
+                "Learned alias '%s' already exists on entry '%s' (term '%s'); "
+                "dropping the proposal.",
+                proposal.utterance,
+                conflict.id,
+                conflict.term,
+            )
+            return None
+
         if self._policy is ApplyPolicy.AUTO_APPLY:
             self._repository.add(proposal.entry, self._clock.now())
             _LOGGER.info(
@@ -174,21 +205,28 @@ class LearnFromOutcome:
         """Bound LEARNED mapping growth after an auto-apply write (ADR-0004).
 
         Only ``LEARNED`` entries are governed (curated entries are never candidates and do
-        not consume cap slots); evicted ids are dropped from the persisted set.
+        not consume cap slots); evicted ids are dropped from the persisted set. The whole
+        pass runs atomically through ``VocabularyRepository.mutate``, so a concurrent
+        write (another auto-learn, a ``mark_used`` stamp, a UI add) landing mid-pass can
+        never be reverted by the write-back.
         """
-        governed = self._repository.load(VocabularyKind.WORD_MAPPING)
-        learned = [entry for entry in governed if entry.entry.origin is VocabularyOrigin.LEARNED]
-        outcome = _GOVERNOR.govern(learned, self._learned_policy, self._clock.now())
-        if not outcome.evicted:
-            return
-        evicted_ids = {entry.id for entry in outcome.evicted}
-        kept = [entry for entry in governed if entry.id not in evicted_ids]
-        self._repository.replace_entries(VocabularyKind.WORD_MAPPING, kept)
-        _LOGGER.info(
-            "Evicted %d least-recently-used learned mapping(s): %s",
-            len(outcome.evicted),
-            ", ".join(sorted(evicted_ids)),
-        )
+
+        def _apply(governed: list[GovernedEntry]) -> list[GovernedEntry] | None:
+            learned = [
+                entry for entry in governed if entry.entry.origin is VocabularyOrigin.LEARNED
+            ]
+            outcome = _GOVERNOR.govern(learned, self._learned_policy, self._clock.now())
+            if not outcome.evicted:
+                return None
+            evicted_ids = {entry.id for entry in outcome.evicted}
+            _LOGGER.info(
+                "Evicted %d least-recently-used learned mapping(s): %s",
+                len(outcome.evicted),
+                ", ".join(sorted(evicted_ids)),
+            )
+            return [entry for entry in governed if entry.id not in evicted_ids]
+
+        self._repository.mutate(VocabularyKind.WORD_MAPPING, _apply)
 
     @staticmethod
     def _is_near_miss(snap: SnapResult | None, match: MatchOutcome | None) -> bool:
@@ -203,6 +241,24 @@ class LearnFromOutcome:
         if match is not None and not match.matched:
             return True
         return snap is not None and snap.decision is SnapDecision.ABSTAINED
+
+
+def _alias_owner_elsewhere(
+    proposal: LearnedProposal, entries: Sequence[VocabularyEntry]
+) -> VocabularyEntry | None:
+    """Return the entry (any origin) with a *different term* already owning the alias.
+
+    Comparison uses the shared :func:`~vaivox.domain.vocabulary.model.normalized_key`
+    (casefold + whitespace collapse), matching the projection's collision discipline.
+    """
+    alias_key = normalized_key(proposal.utterance)
+    term_key = normalized_key(proposal.nearest_phrase)
+    for entry in entries:
+        if normalized_key(entry.term) == term_key:
+            continue  # merging into the same term's entry is fine
+        if any(normalized_key(alias) == alias_key for alias in entry.aliases):
+            return entry
+    return None
 
 
 def _candidate_phrases(snap: SnapResult | None) -> list[tuple[str, float]]:

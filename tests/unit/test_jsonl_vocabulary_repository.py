@@ -1,9 +1,9 @@
 """Tests for the JSONL vocabulary repository adapter (ADR-0004).
 
 Exercises the source/usage split, the join on ``id``, hot usage stamping, additive
-seeding, eviction write-back, graceful degradation, and writer serialization under
-concurrency — all against a tmp data dir so nothing touches the real per-user
-directory.
+seeding, eviction write-back, graceful degradation, atomic ``mutate``, persistence
+failure surfacing, and writer serialization under concurrency — all against a tmp
+data dir so nothing touches the real per-user directory.
 """
 
 from __future__ import annotations
@@ -11,6 +11,9 @@ from __future__ import annotations
 import json
 import threading
 from datetime import datetime
+from pathlib import Path
+
+import pytest
 
 from vaivox.application.ports import VocabularyRepository
 from vaivox.domain.vocabulary.governor import VocabularyGovernor
@@ -19,6 +22,7 @@ from vaivox.domain.vocabulary.model import (
     VocabularyEntry,
     VocabularyKind,
     VocabularyOrigin,
+    VocabularyPersistenceError,
 )
 from vaivox.infrastructure.vocabulary.jsonl_repository import JsonlVocabularyRepository
 
@@ -72,6 +76,30 @@ def test_add_is_idempotent_on_duplicate_id(tmp_path) -> None:
     repo.add(_entry("dup"), _NOW)
 
     assert len(repo.load(_KIND)) == 1
+
+
+def test_readding_an_identical_entry_is_silent(tmp_path, caplog) -> None:
+    # The startup re-migration replays every unchanged legacy entry on every boot; an
+    # identical re-add must not emit one warning per entry per boot.
+    repo = JsonlVocabularyRepository(str(tmp_path))
+    repo.add(_entry("dup"), _NOW)
+
+    with caplog.at_level("WARNING"):
+        repo.add(_entry("dup"), _NOW)
+
+    assert caplog.records == []
+
+
+def test_readding_same_id_with_different_term_warns(tmp_path, caplog) -> None:
+    # A genuine conflict — the same id already carrying different content — still warns.
+    repo = JsonlVocabularyRepository(str(tmp_path))
+    repo.add(VocabularyEntry(id="x", kind=_KIND, term="Kobuleti"), _NOW)
+
+    with caplog.at_level("WARNING"):
+        repo.add(VocabularyEntry(id="x", kind=_KIND, term="kobuleti!"), _NOW)
+
+    assert any("different content" in record.message for record in caplog.records)
+    assert repo.load(_KIND)[0].entry.term == "Kobuleti"  # the existing entry wins
 
 
 def test_add_merges_word_mapping_aliases_for_existing_default(tmp_path) -> None:
@@ -364,3 +392,159 @@ def test_concurrent_add_and_mark_used_lose_nothing(tmp_path) -> None:
     # ...and every concurrent usage stamp survived.
     assert by_id["hot"].usage.hits == operations
     assert by_id["hot"].usage.last_used == _NOW
+
+
+# -- atomic mutate ------------------------------------------------------------------
+
+
+def test_mutate_applies_the_returned_set(tmp_path) -> None:
+    repo = JsonlVocabularyRepository(str(tmp_path))
+    repo.add(_entry("keep"), _NOW)
+    repo.add(_entry("drop"), _NOW)
+
+    repo.mutate(_KIND, lambda governed: [g for g in governed if g.id == "keep"])
+
+    assert [g.id for g in repo.load(_KIND)] == ["keep"]
+
+
+def test_mutate_returning_none_writes_nothing(tmp_path) -> None:
+    repo = JsonlVocabularyRepository(str(tmp_path))
+    repo.add(_entry("a"), _NOW)
+    source = tmp_path / "fuzzy_word.jsonl"
+    before = source.read_text(encoding="utf-8")
+
+    repo.mutate(_KIND, lambda governed: None)
+
+    assert source.read_text(encoding="utf-8") == before
+
+
+def test_mutate_is_atomic_against_a_concurrent_add(tmp_path) -> None:
+    """A write landing while a mutate is in flight must never be lost.
+
+    The mutator blocks inside the critical section while another thread calls
+    ``add``; because both operations share the repository lock the add can only
+    run before or after the whole load-mutate-persist cycle — never between the
+    load and the write, where the old non-atomic read-modify-write reverted it.
+    """
+    repo = JsonlVocabularyRepository(str(tmp_path))
+    repo.add(_entry("existing"), _NOW)
+    mutator_entered = threading.Event()
+    release_mutator = threading.Event()
+
+    def blocking_mutator(governed):
+        mutator_entered.set()
+        release_mutator.wait(timeout=10)
+        return [g for g in governed if g.id != "existing"]  # the mutate removes "existing"
+
+    def mutating() -> None:
+        repo.mutate(_KIND, blocking_mutator)
+
+    def adding() -> None:
+        mutator_entered.wait(timeout=10)
+        repo.add(_entry("concurrent"), _NOW)  # blocks on the lock until the mutate ends
+
+    mutate_thread = threading.Thread(target=mutating)
+    add_thread = threading.Thread(target=adding)
+    mutate_thread.start()
+    add_thread.start()
+    assert mutator_entered.wait(timeout=10)
+    # Give the adder a moment to reach (and block on) the repository lock, then let
+    # the mutator finish its critical section.
+    add_thread.join(timeout=0.3)
+    assert add_thread.is_alive()  # the add is serialized behind the in-flight mutate
+    release_mutator.set()
+    mutate_thread.join(timeout=10)
+    add_thread.join(timeout=10)
+    assert not mutate_thread.is_alive() and not add_thread.is_alive()
+
+    ids = {g.id for g in repo.load(_KIND)}
+    # Both effects survived: the mutate's removal AND the concurrent add.
+    assert ids == {"concurrent"}
+
+
+# -- persistence failures are typed, not swallowed ------------------------------------
+
+
+def _failing_replace(monkeypatch) -> None:
+    def boom(self, target):
+        raise OSError("disk full")
+
+    monkeypatch.setattr(Path, "replace", boom)
+
+
+def test_add_raises_typed_error_when_write_fails(tmp_path, monkeypatch) -> None:
+    repo = JsonlVocabularyRepository(str(tmp_path))
+    _failing_replace(monkeypatch)
+
+    with pytest.raises(VocabularyPersistenceError):
+        repo.add(_entry("a"), _NOW)
+
+
+def test_replace_entries_raises_typed_error_when_write_fails(tmp_path, monkeypatch) -> None:
+    repo = JsonlVocabularyRepository(str(tmp_path))
+    repo.add(_entry("a"), _NOW)
+    _failing_replace(monkeypatch)
+
+    with pytest.raises(VocabularyPersistenceError):
+        repo.replace_entries(_KIND, [])
+
+
+def test_mark_used_swallows_a_persistence_failure(tmp_path, monkeypatch, caplog) -> None:
+    # Usage stamping stays best-effort: a failed sidecar write is logged, never raised
+    # (a lost stamp only weakens the LRU recency signal; it must not break dispatch).
+    repo = JsonlVocabularyRepository(str(tmp_path))
+    repo.add(_entry("a"), _NOW)
+    _failing_replace(monkeypatch)
+
+    with caplog.at_level("WARNING"):
+        repo.mark_used(["a"], _NOW)  # must not raise
+
+    assert any("not persisted" in record.message for record in caplog.records)
+
+
+# -- timezone-aware sidecar timestamps are normalized ----------------------------------
+
+
+def test_aware_usage_timestamp_is_normalized_to_naive(tmp_path) -> None:
+    """One aware ``last_used`` must never poison the governor's datetime comparisons.
+
+    ``SystemClock.now()`` is naive local time; a ``+00:00``-suffixed sidecar value is
+    converted into that frame at parse time, so ``VocabularyGovernor.rank`` (which
+    compares ``last_used`` values) can never hit a naive/aware ``TypeError`` — which
+    would silently kill the LEARNED cap forever via the learner's catch-all.
+    """
+    (tmp_path / "fuzzy_word.jsonl").write_text(
+        json.dumps({"id": "aware", "term": "Texaco", "aliases": [], "origin": "learned"})
+        + "\n"
+        + json.dumps({"id": "naive", "term": "Springfield", "aliases": [], "origin": "learned"})
+        + "\n",
+        encoding="utf-8",
+    )
+    (tmp_path / "fuzzy_word.usage.json").write_text(
+        json.dumps(
+            {
+                "aware": {"last_used": "2026-06-18T12:00:00+00:00", "hits": 3},
+                "naive": {"last_used": "2026-06-18T12:00:00", "hits": 1},
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    governed = JsonlVocabularyRepository(str(tmp_path)).load(_KIND)
+    by_id = {g.id: g for g in governed}
+
+    aware_stats = by_id["aware"].usage
+    assert aware_stats.last_used.tzinfo is None
+    expected = datetime.fromisoformat("2026-06-18T12:00:00+00:00").astimezone().replace(tzinfo=None)
+    assert aware_stats.last_used == expected  # coherent value in the clock's local frame
+    assert aware_stats.hits == 3
+
+    # The decisive regression: ranking a mixed naive/aware store must not raise.
+    ranked = VocabularyGovernor().rank(governed)
+    assert {g.id for g in ranked} == {"aware", "naive"}
+
+    # And a full governance pass over it works too (cap 1 forces comparisons).
+    result = VocabularyGovernor().govern(
+        governed, EvictionPolicy(max_entries=1, grace_window=None), _NOW
+    )
+    assert len(result.kept) == 1

@@ -12,6 +12,7 @@ from datetime import datetime
 
 from vaivox.application.queries import (
     ComputeMetrics,
+    ComputeNearMissReport,
     DescribeStatus,
     DescribeVocabulary,
     DryRunReconcile,
@@ -63,12 +64,28 @@ class FakeTelemetryReader:
         return list(self._outcomes[-limit:])
 
 
+class RecordingTelemetryReader:
+    """Records every ``recent(limit)`` it receives, so clamping is observable."""
+
+    def __init__(self):
+        self.limits = []
+
+    def recent(self, limit):
+        self.limits.append(limit)
+        return []
+
+
 class FakeVocabularyRepository:
     def __init__(self, entries=None):
         self._entries = entries or {}
 
     def load(self, kind):
         return list(self._entries.get(kind, []))
+
+    def mutate(self, kind, mutator):
+        changed = mutator(self.load(kind))
+        if changed is not None:
+            self._entries[kind] = list(changed)
 
 
 def _outcome(raw, matched=None, resolved=None):
@@ -93,6 +110,7 @@ def _tools(telemetry=None, vocabulary=None):
         ListRecentReconciliations(telemetry),
         ComputeMetrics(telemetry),
         DescribeVocabulary(vocabulary),
+        near_miss_report=ComputeNearMissReport(telemetry),
     )
 
 
@@ -132,6 +150,32 @@ def test_recent_reconciliations_tool_respects_limit():
     assert payload["limit"] == 2
     assert payload["count"] == 2
     assert [event["raw_text"] for event in payload["events"]] == ["3", "4"]
+
+
+def test_recent_reconciliations_clamps_limit_like_the_http_api():
+    # Regression: the MCP tool must clamp exactly like GET /reconciliations —
+    # floor at 1, capped at MAX_RECONCILIATIONS_LIMIT (500).
+    telemetry = RecordingTelemetryReader()
+    tools = _tools(telemetry=telemetry)
+
+    low = tools.recent_reconciliations(limit=-5)
+    high = tools.recent_reconciliations(limit=1_000_000)
+
+    assert telemetry.limits == [1, 500]
+    assert low["limit"] == 1
+    assert high["limit"] == 500
+
+
+def test_near_misses_clamps_window_like_the_http_api():
+    # Regression: a negative window silently returned an empty report; it now clamps to
+    # [1, MAX_NEAR_MISS_WINDOW] (5000) exactly like GET /near-misses.
+    telemetry = RecordingTelemetryReader()
+    tools = _tools(telemetry=telemetry)
+
+    tools.near_misses(window=-1)
+    tools.near_misses(window=999_999)
+
+    assert telemetry.limits == [1, 5000]
 
 
 def test_vocabulary_tool_groups_by_kind():

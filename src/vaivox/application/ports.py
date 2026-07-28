@@ -12,7 +12,7 @@ infrastructure import.
 
 from __future__ import annotations
 
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from datetime import datetime
 from enum import Enum
@@ -275,6 +275,26 @@ class VocabularyRepository(Protocol):
 
         The write-back of a :class:`~vaivox.domain.vocabulary.model.EvictionResult`'s
         ``kept`` entries after a governance pass.
+        """
+
+    def mutate(
+        self,
+        kind: VocabularyKind,
+        mutator: Callable[[list[GovernedEntry]], list[GovernedEntry] | None],
+    ) -> None:
+        """Atomically read-modify-write the entries of ``kind``.
+
+        The adapter loads the governed entries, applies ``mutator``, and persists the
+        returned list — all under one internal lock, so a concurrent ``add`` /
+        ``mark_used`` / ``mutate`` from another thread (API server, PTT thread, UI)
+        can never land between the read and the write and be silently reverted (a
+        lost-update race). ``mutator`` returning ``None`` means "no change": nothing
+        is written.
+
+        Args:
+            kind: The vocabulary to mutate.
+            mutator: Pure transformation of the loaded entries. It must return the
+                complete new entry set to persist, or ``None`` to skip the write.
         """
 
 

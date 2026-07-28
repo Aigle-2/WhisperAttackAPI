@@ -8,3 +8,8 @@ SMOKE [RED]
 # "Chaff Program [1..5]" profile pattern: ADR-0012 kind priority — the mission
 # doAction must win over the VoiceAttack rewrite (priority-inversion regression).
 CHAFF PROGRAM 3
+# Embedded-phase distractor: this two-token label sits contiguously inside every
+# "chaff program N" utterance, but an embedded (inferred, synthetic-100) F10 hit must
+# NEVER preempt a complete structural pattern match — only a whole-query exact does
+# (see the "Chaff program 4" case).
+CHAFF PROGRAM

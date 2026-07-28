@@ -11,7 +11,7 @@ import logging
 import math
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
-from threading import Event, Lock
+from threading import Event, Lock, Thread
 
 from vaivox.application.learn_from_outcome import ApplyPolicy, LearnFromOutcome
 from vaivox.application.ports import (
@@ -217,13 +217,20 @@ def build(
     hook_installer: DcsHookInstaller | None = None
     live_index: Callable[[], Mapping[str, int]] | None = None
     live_entries: Callable[[], Sequence[MissionMenuEntry]] | None = None
+    # Late-bound so the listener (built before the mission-refresh use case exists) can
+    # trigger an immediate overlay refresh on every live-map change AND invalidation.
+    # Without it, a TTL expiry / listener failure would leave stale available=True F10
+    # surfaces shadowing same-name static commands until the next poll tick (up to
+    # mission_f10_poll_interval_seconds).
+    mission_refresh_holder: list[Callable[[], object]] = []
     if config.get_bool_setting("vaicom_f10_live_menu", True):
         menu_port = config.get_vaicom_f10_menu_port()
         menu_listener = MissionMenuListener(
             port=menu_port,
             persist_path=menu_file_path(config.app_data_location),
-            on_update=lambda count: reporter.report(
-                f"F10 live menu active: {count} dispatchable commands", StatusLevel.DETAIL
+            on_update=build_menu_refresh_trigger(
+                reporter,
+                lambda: mission_refresh_holder[0] if mission_refresh_holder else None,
             ),
             on_error=lambda message: reporter.report(message, StatusLevel.WARNING),
         )
@@ -266,6 +273,11 @@ def build(
     # too early — StopAndReconcile stops the recorder before the matching state is read).
     activity = UtteranceActivity()
     matching = build_matching(config, recorder, activity, reporter, get_current_aircraft)
+    # Eager idle checkpoint (ADR-0009): the routing path only reads matching state while
+    # the gate is closed, so a swap staged mid-utterance would otherwise stay pending
+    # until an unrelated idle-time read (Commands window, API). Applying at the all-clear
+    # moment makes "applies right after the utterance completes" actually true.
+    activity.on_all_clear = matching.checkpoint
     add_word_mapping = AddWordMapping(vocabulary_repository, clock)
     # The vocabulary learning loop (ADR-0006): on a confirmed not-matched / snap-abstained
     # VoiceAttack dispatch, derive a learned mapping proposal. Reuses the same repository +
@@ -295,7 +307,15 @@ def build(
         learn_from_outcome,
         activity,
     )
-    shutdown = Shutdown(request_shutdown, reporter)
+    shutdown = Shutdown(
+        request_shutdown,
+        reporter,
+        # Flush an in-flight recording BEFORE the UI teardown: the stop-and-reconcile
+        # path reports through Tk widgets, so flushing after the window is destroyed
+        # would lose the last command in an exception cascade.
+        is_recording=lambda: recorder.is_recording,
+        flush_recording=stop_and_reconcile.execute,
+    )
 
     def on_startup() -> bool:
         return load_speech_to_text(speech_to_text, config.get_stt_backend(), reporter)
@@ -378,6 +398,9 @@ def build(
         apply_mission_phrase_index,
         verbose=lambda: config.get_bool_setting("mission_f10_verbose_logging", False),
     )
+    # Arm the listener's refresh trigger now that the use case exists (see the holder
+    # comment above). The refresh path is serialized by ``apply_phrase_index_lock``.
+    mission_refresh_holder.append(refresh_mission_vocabulary.execute)
 
     api_server: IntrospectionServer | None = None
     if config.get_bool_setting("api_enabled", False):
@@ -429,6 +452,51 @@ def build(
         menu_listener=menu_listener,
         hook_installer=hook_installer,
     )
+
+
+def build_menu_refresh_trigger(
+    reporter: StatusReporter,
+    get_mission_refresh: Callable[[], Callable[[], object] | None],
+) -> Callable[[int], None]:
+    """Build the menu listener ``on_update`` callback: report, then refresh the overlay.
+
+    The listener emits ``on_update`` with the dispatchable count on every settled commit
+    **and on every invalidation** (TTL expiry, overflow marker, receive-loop death — all
+    emit ``on_update(0)``). Each event schedules one
+    :class:`~vaivox.application.refresh_vocabulary.RefreshMissionVocabulary` pass on a
+    daemon thread so the command-surface catalog tracks the live map immediately: after
+    an invalidation, a stale ``available=True`` F10 surface would otherwise keep
+    outranking a same-name static VoiceAttack command (ADR-0012 score-100 exact live F10)
+    until the next mission poll tick — up to ``mission_f10_poll_interval_seconds``.
+
+    The refresh never runs inline on the listener's receive loop, and any exception is
+    swallowed (logged) so a refresh fault cannot kill the trigger path. Serialization of
+    the actual apply is provided by the composition's ``apply_phrase_index_lock``.
+
+    Args:
+        reporter: The user-facing status reporter.
+        get_mission_refresh: Late-bound accessor for the mission-refresh callable
+            (``None`` until the use case is constructed; events before that only report).
+
+    Returns:
+        The ``on_update`` callback to wire into :class:`MissionMenuListener`.
+    """
+
+    def on_update(count: int) -> None:
+        reporter.report(f"F10 live menu active: {count} dispatchable commands", StatusLevel.DETAIL)
+        refresh = get_mission_refresh()
+        if refresh is None:
+            return
+
+        def run() -> None:
+            try:
+                refresh()
+            except Exception:
+                _LOGGER.exception("Live-menu-triggered mission vocabulary refresh failed.")
+
+        Thread(target=run, name="vaivox-mission-overlay-refresh", daemon=True).start()
+
+    return on_update
 
 
 def _merge_phrase_indexes(base: Sequence[str], mission: Sequence[str]) -> list[str]:

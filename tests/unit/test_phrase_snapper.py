@@ -143,6 +143,68 @@ def test_exact_match_snaps_despite_a_runner_up_within_the_margin() -> None:
     assert result.near_misses == ()
 
 
+def test_transposed_digits_never_snap_in_the_high_band() -> None:
+    # Regression (digit-sequence guard): token_sort_ratio scores "select waypoint 3 4"
+    # vs "Select waypoint 4 3" at 100 — a *different* command. It must abstain (near-miss
+    # telemetry), never snap, no matter the score or margin.
+    snapper = PhraseSnapper(["Select waypoint 4 3", "Overlord bogey dope"])
+
+    result = snapper.snap("select waypoint 3 4")
+
+    assert result.decision is SnapDecision.ABSTAINED
+    assert result.text == "select waypoint 3 4"  # unchanged
+    assert result.near_misses  # lands in near-miss telemetry
+
+
+def test_transposed_digits_abstain_in_the_mid_band_too() -> None:
+    # The same guard with thresholds putting the score in [LOW, HIGH): still abstains.
+    snapper = PhraseSnapper(["Squawk 3 2 1 0", "Overlord bogey dope"], high=101.0, low=50.0)
+
+    result = snapper.snap("squawk 0 1 2 3")
+
+    assert result.decision is SnapDecision.ABSTAINED
+    assert result.text == "squawk 0 1 2 3"
+
+
+def test_equal_digit_sequences_still_snap() -> None:
+    # A leading filler keeps this off the exact short-circuit; the digit sequences are
+    # identical, so the guard stays out of the way and the scored band snaps.
+    snapper = PhraseSnapper(["Select waypoint 4 3", "Overlord bogey dope"])
+
+    result = snapper.snap("uh select waypoint 4 3")
+
+    assert result.decision is SnapDecision.SNAPPED
+    assert result.text == "Select waypoint 4 3"
+
+
+def test_exact_match_with_digits_still_snaps() -> None:
+    result = PhraseSnapper(["Select waypoint 4 3"]).snap("select waypoint 4 3")
+
+    assert result.decision is SnapDecision.SNAPPED
+    assert result.text == "Select waypoint 4 3"
+    assert result.score == 100.0
+
+
+def test_digit_free_phrases_are_unaffected_by_the_guard() -> None:
+    # The guard needs digit tokens on BOTH sides; the digit-free eval recoveries from
+    # test_high_confidence_near_miss_snaps_to_correct_phrase keep snapping.
+    result = PhraseSnapper(INDEX).snap("uh Springfield request startup")
+
+    assert result.decision is SnapDecision.SNAPPED
+    assert result.text == "Springfield request startup"
+
+
+def test_digits_on_one_side_only_do_not_trigger_the_guard() -> None:
+    # The guard requires digit tokens on BOTH sides: a digit-free candidate is decided
+    # by the normal bands exactly as before (here a high-confidence snap).
+    snapper = PhraseSnapper(["Overlord bogey dope"])
+
+    result = snapper.snap("overlord bogey dope 5")
+
+    assert result.decision is SnapDecision.SNAPPED
+    assert result.text == "Overlord bogey dope"
+
+
 def test_empty_index_is_a_no_op() -> None:
     result = PhraseSnapper([]).snap("texaco request rejoin")
 

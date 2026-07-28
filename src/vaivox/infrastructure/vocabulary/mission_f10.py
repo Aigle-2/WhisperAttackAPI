@@ -59,13 +59,20 @@ _MISSION_MARKER_RE = re.compile(
 # single-line pattern cannot match — without a fallback the scoper would walk back to the
 # PREVIOUS mission's marker and silently surface the prior mission's commands as current.
 # The multi-line variant is only tried at a position where the single-line match failed,
-# and only within a short bound, so spurious "Mission title:" free text (no ", Menu
-# name:" nearby) still falls through to the walk-back.
+# and it tolerates **at most one line break** inside the title (plus the short bound), so
+# spurious "Mission title:" free text cannot bind to an unrelated ", Menu name:" several
+# lines later and cut off the current mission's commands; it falls through to the
+# walk-back instead.
 _MISSION_MARKER_MULTILINE_RE = re.compile(
-    r"Mission title:\s*(?P<title>.*?),\s*Menu name:",
-    re.IGNORECASE | re.DOTALL,
+    r"Mission title:[ \t]*(?P<title>[^\n]*\n[^\n]*?),[ \t]*Menu name:",
+    re.IGNORECASE,
 )
 _MULTILINE_MARKER_BOUND = 500
+# Marker scoping must see markers in ANY casing: the diagnostics count case-insensitively
+# and the marker patterns are IGNORECASE, so the reverse scan is too — a case-sensitive
+# search would skip an oddly-cased marker while still counting it (contradictory
+# diagnostics, older missions' commands surfaced).
+_MISSION_MARKER_START_RE = re.compile(r"Mission title:", re.IGNORECASE)
 _CURRENT_F10_RE = re.compile(
     r"\bSet menu F10 item:\s*(?P<identifier>Action\s+.*?),\s*"
     r"ActionIndex:\s*(?P<action_index>-?\d+),\s*Command ID:\s*(?P<command_id>-?\d+)",
@@ -465,15 +472,12 @@ def _current_mission_text(text: str) -> tuple[str, str | None, bool]:
     briefings) without the ``, Menu name:`` remainder. Such spurious occurrences are
     skipped by walking backwards to the previous occurrence until a well-formed marker
     matches; only when **no** well-formed marker exists does the whole window apply.
+    The scan is case-insensitive (matching the marker patterns and the diagnostics
+    counter), so an oddly-cased marker scopes instead of silently falling through to an
+    older mission's block.
     """
-    end = len(text)
-    while True:
-        marker_start = max(
-            text.rfind("Mission title:", 0, end),
-            text.rfind("mission title:", 0, end),
-        )
-        if marker_start < 0:
-            return text, None, False
+    for start_match in reversed(list(_MISSION_MARKER_START_RE.finditer(text))):
+        marker_start = start_match.start()
         marker = _MISSION_MARKER_RE.match(text, marker_start)
         if marker is None:
             # A newline inside the mission title splits the marker line: retry with the
@@ -485,7 +489,7 @@ def _current_mission_text(text: str) -> tuple[str, str | None, bool]:
         if marker is not None:
             latest_title = " ".join(marker.group("title").split())
             return text[marker_start:], latest_title, True
-        end = marker_start
+    return text, None, False
 
 
 def _dedupe_items(items: list[_F10Item], max_phrases: int) -> list[_F10Item]:
@@ -521,15 +525,22 @@ def _surface_from_item(
     item: _F10Item,
     *,
     dispatch_index: int | None = None,
-    menu_path: tuple[str, ...] = (),
+    menu_path: tuple[str, ...] | None = None,
     semantic_aliases: tuple[str, ...] = (),
     available: bool = True,
     unavailable_reason: str | None = None,
 ) -> CommandSurface:
-    """Build a surface, copying only an explicitly supplied live dispatch index."""
-    semantics = classify_live_surface(item.label, menu_path)
+    """Build a surface, copying only an explicitly supplied live dispatch index.
+
+    ``menu_path`` is copied verbatim onto the typed target: live-map surfaces carry their
+    real path (the empty tuple means a genuine F10-root item, matched exactly at send
+    time), while log-only surfaces without live information keep ``None`` (no path
+    constraint) so legacy behavior is preserved.
+    """
+    semantics = classify_live_surface(item.label, menu_path or ())
+    path_key = _surface_key("/".join(menu_path or ()))
     return CommandSurface(
-        id=f"mission_f10:{_surface_key(item.identifier)}:{_surface_key('/'.join(menu_path))}",
+        id=f"mission_f10:{_surface_key(item.identifier)}:{path_key}",
         label=item.label,
         aliases=_f10_aliases(item.identifier),
         source="mission_f10",
@@ -580,7 +591,7 @@ def _display_phrases(surfaces: Sequence[CommandSurface]) -> tuple[str, ...]:
         target = surface.dispatch_target
         assert isinstance(target, VaicomF10Action)
         if surface.available:
-            path = " / ".join(target.menu_path)
+            path = " / ".join(target.menu_path or ())
             suffix = f" — live ({path})" if path else " — live"
         else:
             suffix = " — unavailable"

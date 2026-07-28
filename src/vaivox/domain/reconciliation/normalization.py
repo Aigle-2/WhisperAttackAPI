@@ -41,8 +41,26 @@ def replace_word_mappings(word_mappings: Mapping[str, str], text: str) -> str:
     return text
 
 
+#: Apostrophes joining two word characters are deleted so contractions stay one token
+#: ("don't" -> "dont"), covering both the ASCII quote and the typographic U+2019.
+_INTRA_WORD_APOSTROPHE = re.compile("(?<=\\w)['\u2019](?=\\w)")
+
+#: Thousands-separator commas between digits are deleted ("10,000" -> "10000").
+_DIGIT_GROUP_COMMA = re.compile(r"(?<=\d),(?=\d)")
+
+#: Every remaining punctuation mark except the hyphen folds to a space.
+_NON_WORD = re.compile(r"[^\w\s-]")
+
+#: Hyphens survive only between two word characters ("bogey-dope"); stray ones fold.
+_STRAY_HYPHEN = re.compile(r"(?<!\w)-|-(?!\w)")
+
+
 def strip_punctuation(text: str) -> str:
     """Remove stray punctuation and collapse runs of whitespace.
+
+    Apostrophes inside contractions and commas inside digit groups are deleted (the
+    surrounding characters join); every other punctuation mark folds to a space, except
+    a hyphen between two word characters, which is kept ("bogey-dope").
 
     Args:
         text: The text to clean.
@@ -50,5 +68,8 @@ def strip_punctuation(text: str) -> str:
     Returns:
         The text with punctuation removed and whitespace collapsed to single spaces.
     """
-    text = re.sub(r"([^\w\d\s])*(?![\w\-\w])(?![^-])?", " ", text)
+    text = _INTRA_WORD_APOSTROPHE.sub("", text)
+    text = _DIGIT_GROUP_COMMA.sub("", text)
+    text = _NON_WORD.sub(" ", text)
+    text = _STRAY_HYPHEN.sub(" ", text)
     return re.sub(r"\s+", " ", text).strip()

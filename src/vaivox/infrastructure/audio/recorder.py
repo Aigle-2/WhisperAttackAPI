@@ -45,7 +45,15 @@ class SoundDeviceRecorder:
         return self._audio_file
 
     def start(self) -> None:
-        """Open the output file and begin streaming microphone audio into it."""
+        """Open the output file and begin streaming microphone audio into it.
+
+        A start while a recording is already in progress is ignored (mirroring the
+        use-case-level guard): honouring it would truncate the in-progress file,
+        orphan the first input stream, and interleave both streams into the new file.
+        """
+        if self._recording:
+            _LOGGER.warning("Already recording; ignoring start request.")
+            return
         import sounddevice as sd
         import soundfile as sf
 

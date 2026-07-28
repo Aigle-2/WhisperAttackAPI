@@ -392,7 +392,10 @@ def _ordered_match(
     The one interpretation allowed is numeric: a contiguous run of single-digit numeric
     slots may be filled by fewer spoken digit tokens (e.g. ``96`` filling
     ``[0..9] [0..9] [0..9]`` as ``0 9 6``) because the spoken number alone determines
-    every digit — zero-padding only, never a nonzero default digit.
+    every digit — zero-padding only, never a nonzero default digit. A run mixing a
+    wider-bounded slot with single-digit slots is filled greedily left-to-right within
+    each slot's bounds (``[1..20] [0..9]`` spoken "one two five" -> 12, 5), with every
+    digit spoken — never padded or defaulted.
     """
     numeric_runs = _numeric_runs(elements)
     # Failure memo: whether a (element, token) state can complete depends only on those
@@ -532,7 +535,15 @@ def _fill_numeric_run(
         return None
 
     if not all(start <= 9 and end <= 9 for start, end in ranges):
-        return None
+        # Mixed run: at least one slot bounded above 9 alongside single-digit slots
+        # (e.g. ``[1..20] [0..9]`` spoken "one two five" -> 12, 5). Fill greedily
+        # left-to-right over the concatenated spoken digits, backtracking when the
+        # remainder cannot fill the rest; every digit must be spoken (no zero padding
+        # across a mixed run).
+        mixed = _fill_mixed_run("".join(number_tokens), ranges)
+        if mixed is None:
+            return None
+        return mixed, len(number_tokens)
     token_count = 0
     digits = ""
     for candidate in number_tokens:
@@ -556,6 +567,32 @@ def _fill_numeric_run(
         if not start <= value <= end:
             return None
     return tuple(digits), token_count
+
+
+def _fill_mixed_run(
+    digits: str,
+    ranges: Sequence[tuple[int, int]],
+    slot_index: int = 0,
+    position: int = 0,
+) -> tuple[str, ...] | None:
+    """Distribute spoken digits across a mixed-bounds numeric run, greedy left-to-right.
+
+    A slot bounded above 9 takes the longest digit prefix within its bounds (shrinking
+    on backtrack); a single-digit slot takes exactly one digit. Every digit must be
+    consumed and every slot filled, so the spoken number alone determines each value.
+    """
+    if slot_index == len(ranges):
+        return () if position == len(digits) else None
+    start, end = ranges[slot_index]
+    max_take = 1 if end <= 9 else len(str(end))
+    for take in range(min(max_take, len(digits) - position), 0, -1):
+        value = int(digits[position : position + take])
+        if not start <= value <= end:
+            continue
+        rest = _fill_mixed_run(digits, ranges, slot_index + 1, position + take)
+        if rest is not None:
+            return (str(value), *rest)
+    return None
 
 
 def _format_numeric_run(run: Sequence[_Slot]) -> str:
@@ -677,15 +714,23 @@ def _tokens_match(
 
 
 def _aircraft_priority(scope: str, current_aircraft: str | None) -> int:
-    tags = tuple(tag.strip() for tag in scope.split(",") if tag.strip() and tag != "global")
+    """Rank a surface's aircraft-scope affinity (2 current, 1 global, 0 unknown, -1 excluded).
+
+    Tags are stripped *before* the ``global`` comparison, so a scope list like
+    ``"F-4E, global"`` keeps its global applicability: the pattern is preferred in the
+    F-4E (priority 2) but stays dispatchable — never excluded — for any other aircraft.
+    """
+    raw_tags = tuple(tag.strip() for tag in scope.split(",") if tag.strip())
+    has_global = any(tag.casefold() == "global" for tag in raw_tags)
+    tags = tuple(tag for tag in raw_tags if tag.casefold() != "global")
     if not tags:
         return 1
     current = _aircraft_key(current_aircraft)
     if not current:
-        return 0
+        return 1 if has_global else 0
     if any(_tags_match(_aircraft_key(tag), current) for tag in tags):
         return 2
-    return -1
+    return 1 if has_global else -1
 
 
 def _tags_match(tag: str, current: str) -> bool:

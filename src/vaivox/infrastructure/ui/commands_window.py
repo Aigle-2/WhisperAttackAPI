@@ -56,7 +56,8 @@ def sort_commands(commands: Iterable[str]) -> list[str]:
 
     Returns:
         The non-blank phrases, de-duplicated case-insensitively (first casing wins) and
-        sorted case-insensitively ascending.
+        sorted case-insensitively ascending. De-duplication uses ``casefold`` so it
+        agrees with :func:`sort_command_entries`'s merge key (``"ß"`` vs ``"SS"``).
     """
     seen: set[str] = set()
     unique: list[str] = []
@@ -64,12 +65,12 @@ def sort_commands(commands: Iterable[str]) -> list[str]:
         text = command.strip()
         if not text:
             continue
-        key = text.lower()
+        key = text.casefold()
         if key in seen:
             continue
         seen.add(key)
         unique.append(text)
-    return sorted(unique, key=str.lower)
+    return sorted(unique, key=str.casefold)
 
 
 def filter_commands(commands: Sequence[str], query: str) -> list[str]:

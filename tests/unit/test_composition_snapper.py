@@ -144,13 +144,13 @@ def test_resolve_voiceattack_read_timeout_defaults_when_unset(tmp_path) -> None:
     assert resolve_voiceattack_read_timeout(config) == 0.5
 
 
-@pytest.mark.parametrize("bad_value", ["0", "-1.5", "nan", "inf", "-inf"])
+@pytest.mark.parametrize("bad_value", ["0", "-1.5"])
 def test_resolve_voiceattack_read_timeout_reverts_invalid_values_with_a_warning(
     tmp_path, bad_value
 ) -> None:
-    # A read_timeout <= 0 (or non-finite) makes the reply deadline (read_timeout * 3)
-    # expire before the first recv: every match would silently degrade to unknown-parity.
-    # Like resolve_snap_thresholds, the invalid value reverts LOUDLY to the default.
+    # A read_timeout <= 0 makes the reply deadline (read_timeout * 3) expire before the
+    # first recv: every match would silently degrade to unknown-parity. Like
+    # resolve_snap_thresholds, the invalid value reverts LOUDLY to the default.
     config = _config_with_settings(tmp_path, f"voiceattack_read_timeout={bad_value}\n")
     reporter = FakeReporter()
 
@@ -158,6 +158,17 @@ def test_resolve_voiceattack_read_timeout_reverts_invalid_values_with_a_warning(
     assert len(reporter.lines) == 1
     message, _level = reporter.lines[0]
     assert "voiceattack_read_timeout" in message
+
+
+@pytest.mark.parametrize("bad_value", ["nan", "inf", "-inf"])
+def test_resolve_voiceattack_read_timeout_reverts_non_finite_values(tmp_path, bad_value) -> None:
+    # Non-finite values are now rejected upstream by get_float_setting (log warning +
+    # per-key default), so the composition resolver receives the finite default and stays
+    # quiet — the revert itself is what matters and is pinned at the settings layer.
+    config = _config_with_settings(tmp_path, f"voiceattack_read_timeout={bad_value}\n")
+    reporter = FakeReporter()
+
+    assert resolve_voiceattack_read_timeout(config, reporter) == 0.5
 
 
 def test_phrase_index_merge_keeps_permanent_and_mission_entries_distinct() -> None:

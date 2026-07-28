@@ -147,6 +147,57 @@ def test_multiline_mission_title_still_scopes_to_the_current_mission() -> None:
     assert parse_f10_phrases(text) == ["CHECK IN"]
 
 
+def test_oddly_cased_mission_marker_still_scopes_to_the_current_mission() -> None:
+    # BUG-7 regression: the reverse marker scan used case-sensitive rfind for exactly two
+    # casings while the marker patterns are IGNORECASE — an oddly-cased marker was
+    # counted by diagnostics but invisible to scoping, surfacing older missions' commands.
+    text = "\n".join(
+        [
+            "Mission title: Old Mission, Menu name: Other",
+            "Set menu F10 item: Action OLD COMMAND, ActionIndex: 1, Command ID: 20002",
+            "MISSION TITLE: Current Mission, MENU NAME: Other",
+            "Set menu F10 item: Action CHECK IN, ActionIndex: 1, Command ID: 20003",
+        ]
+    )
+
+    assert parse_f10_phrases(text) == ["CHECK IN"]
+
+
+def test_oddly_cased_marker_keeps_diagnostics_consistent_with_scoping(tmp_path) -> None:
+    log = tmp_path / "VAICOMPRO.log"
+    log.write_text(
+        "MISSION TITLE: Current Mission, MENU NAME: Other\n"
+        "Set menu F10 item: Action CHECK IN, ActionIndex: 1, Command ID: 20003\n",
+        encoding="utf-8",
+    )
+
+    snapshot = VaicomF10MissionVocabulary(str(log)).load()
+
+    diagnostics = snapshot.diagnostics
+    assert diagnostics is not None
+    assert diagnostics.mission_markers == 1
+    assert diagnostics.latest_mission == "Current Mission"
+    assert diagnostics.fallback_used is False  # scoped, not the whole-log fallback
+    assert [surface.label for surface in snapshot.surfaces] == ["CHECK IN"]
+
+
+def test_spurious_title_does_not_bind_to_a_menu_name_lines_later() -> None:
+    # BUG-8 regression: the multiline marker variant was DOTALL bounded only by 500
+    # characters, so spurious "Mission title:" free text could bind to an unrelated
+    # ", Menu name:" several lines later and cut off the current mission's commands.
+    text = "\n".join(
+        [
+            "Mission title: Real Mission, Menu name: Other",
+            "Set menu F10 item: Action CHECK IN, ActionIndex: 1, Command ID: 20003",
+            "Briefing echo: Mission title: spurious free text",
+            "noise line one",
+            "noise line two, Menu name: fake",
+        ]
+    )
+
+    assert parse_f10_phrases(text) == ["CHECK IN"]
+
+
 def test_whole_log_fallback_applies_only_when_no_wellformed_marker_exists() -> None:
     text = "\n".join(
         [
@@ -440,7 +491,8 @@ def test_live_path_and_local_vaicom_aliases_build_an_active_surface(tmp_path) ->
     )
 
     assert resolution.decision is CommandResolutionDecision.RESOLVED
-    assert resolution.matched_alias == "request engine start"
+    # The verbatim embedded alias wins before intent inference (ADR-0012 phase order).
+    assert resolution.matched_alias == "Request To Start Engines"
 
 
 def test_builtin_ai_atc_taxi_alias_resolves_against_the_live_surface(tmp_path) -> None:
@@ -482,7 +534,60 @@ def test_builtin_ai_atc_taxi_alias_resolves_against_the_live_surface(tmp_path) -
     assert resolution.decision is CommandResolutionDecision.RESOLVED
     assert resolution.surface is not None
     assert resolution.surface.label == "Request Taxi to Runway"
-    assert resolution.matched_alias == "request taxi"
+    # The verbatim embedded alias wins before intent inference (ADR-0012 phase order).
+    assert resolution.matched_alias == "Request Taxi for Takeoff"
+
+
+def test_log_only_surface_carries_no_menu_path_constraint() -> None:
+    # BUG-1: a surface built without live-map information must say "path unknown"
+    # (None -> label-only send-time matching), never claim the F10 root.
+    text = "\n".join(
+        [
+            "Mission title: AI ATC Nellis, Menu name: Other",
+            "Set menu F10 item: Action FLEX NORTH, ActionIndex: 3, Command ID: 20042",
+        ]
+    )
+
+    [surface] = parse_f10_surfaces(text)
+
+    target = surface.dispatch_target
+    assert isinstance(target, VaicomF10Action)
+    assert target.menu_path is None
+
+
+def test_live_root_entry_keeps_the_empty_path_as_a_real_root_constraint(tmp_path) -> None:
+    # BUG-1: the hook emits path () for items directly under the F10 root; the adapter
+    # must copy it verbatim so the sink can match the root entry exactly.
+    entry = MissionMenuEntry("CHECK IN", 2, ())
+    snapshot = VaicomF10MissionVocabulary(
+        str(tmp_path / "missing.log"), live_entries=lambda: (entry,)
+    ).load()
+
+    [surface] = snapshot.surfaces
+    target = surface.dispatch_target
+
+    assert surface.available is True
+    assert isinstance(target, VaicomF10Action)
+    assert target.menu_path == ()
+    assert target.action_index == 2
+
+
+def test_unavailable_log_item_next_to_live_entries_has_no_path_constraint(tmp_path) -> None:
+    log = tmp_path / "VAICOMPRO.log"
+    log.write_text(
+        "Mission title: AI ATC Nellis, Menu name: Other\n"
+        "Adding new menu item: Action GHOST COMMAND\n",
+        encoding="utf-8",
+    )
+    live = MissionMenuEntry("FLEX NORTH", 4, ("ATC",))
+
+    surfaces = VaicomF10MissionVocabulary(str(log), live_entries=lambda: (live,)).load().surfaces
+    ghost = next(surface for surface in surfaces if surface.label == "GHOST COMMAND")
+
+    target = ghost.dispatch_target
+    assert isinstance(target, VaicomF10Action)
+    assert ghost.available is False
+    assert target.menu_path is None
 
 
 def test_inactive_dynamic_alias_is_rejected_instead_of_falling_through(tmp_path) -> None:

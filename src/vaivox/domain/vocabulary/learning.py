@@ -22,6 +22,11 @@ Safety rails (the learning-loop audit fixes):
 
 - **Score gate** — a candidate below :data:`DEFAULT_MIN_LEARN_SCORE` is noise, not a
   near-miss; no proposal is made (a garbage mapping would self-reinforce once applied).
+  The gate is applied **twice**: to the caller-supplied snap score (measured on the
+  post-fuzzy command text) *and* to the utterance actually being learned — the
+  cleaned-stage alias — rescored here against the target term with the snapper's
+  scorer family (``rapidfuzz``). Without the second check, a dissimilar raw alias
+  could ride in on a snap score the pipeline earned *after* fuzzy correction.
 - **Merge-by-term** — when a ``LEARNED`` entry for the same term already exists, the
   proposal reuses its id so the repository merges the new alias into it instead of
   accumulating ``-2``/``-3`` duplicate entries; an alias the entry already covers yields
@@ -37,10 +42,13 @@ from __future__ import annotations
 from collections.abc import Sequence
 from dataclasses import dataclass
 
+from rapidfuzz import fuzz
+
 from vaivox.domain.vocabulary.model import (
     VocabularyEntry,
     VocabularyKind,
     VocabularyOrigin,
+    normalized_key,
 )
 
 #: Below this similarity the "nearest" phrase is noise, not a near-miss: writing a mapping
@@ -89,8 +97,11 @@ def propose_from_near_miss(
     best-scoring valid candidate phrase as a ``LEARNED`` ``WORD_MAPPING`` (``term`` =
     candidate, ``aliases`` = the utterance). No proposal is made when there is no signal to
     learn from — a blank utterance, no candidates, a best candidate below ``min_score``,
-    an utterance that already *is* the best candidate, an alias the term's entry already
-    covers, or a term owned by a curated (non-``LEARNED``) entry.
+    an utterance whose *own* similarity to the candidate is below ``min_score`` (the
+    supplied snap score is measured on post-fuzzy text; the alias learned here is the
+    pre-fuzzy cleaned text, so it must independently resemble the term), an utterance
+    that already *is* the best candidate, an alias the term's entry already covers, or a
+    term owned by a curated (non-``LEARNED``) entry.
 
     The function is pure and total: same inputs, same output; it never touches disk, the
     clock, or a repository.
@@ -116,16 +127,23 @@ def propose_from_near_miss(
     nearest_phrase = nearest_phrase.strip()
     if not nearest_phrase or score < min_score:
         return None
-    if _normalize(spoken) == _normalize(nearest_phrase):
+    if normalized_key(spoken) == normalized_key(nearest_phrase):
+        return None
+    # The caller's score was measured on the post-fuzzy text; the alias written here is
+    # the pre-fuzzy cleaned text. Gate that alias itself against the term with the
+    # snapper's scorer family, so a dissimilar surface form can never be learned on the
+    # strength of a score the pipeline only earned after fuzzy correction.
+    alias_score = fuzz.token_sort_ratio(normalized_key(spoken), normalized_key(nearest_phrase))
+    if alias_score < min_score:
         return None
 
-    term_key = _normalize(nearest_phrase)
+    term_key = normalized_key(nearest_phrase)
     owner = next(
-        (entry for entry in existing_entries if _normalize(entry.term) == term_key),
+        (entry for entry in existing_entries if normalized_key(entry.term) == term_key),
         None,
     )
     if owner is not None:
-        if any(_normalize(alias) == _normalize(spoken) for alias in owner.aliases):
+        if any(normalized_key(alias) == normalized_key(spoken) for alias in owner.aliases):
             return None  # already covered — nothing new to learn
         if owner.origin is not VocabularyOrigin.LEARNED:
             return None  # curated entry owns the term — a human decision, never auto-grown
@@ -158,11 +176,6 @@ def propose_from_near_miss(
         score=score,
         entry=entry,
     )
-
-
-def _normalize(text: str) -> str:
-    """Lowercase and collapse whitespace (mirrors the snapper/oracle normalization)."""
-    return " ".join(text.lower().split())
 
 
 def _slug(text: str) -> str:

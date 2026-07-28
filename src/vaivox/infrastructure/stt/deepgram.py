@@ -136,15 +136,24 @@ class DeepgramBackend:
             raise SpeechToTextError("Deepgram response did not contain transcript channels.")
 
         transcripts: list[str] = []
+        transcript_field_present = False
         for channel in channels:
             alternatives = channel.get("alternatives", [])
             if alternatives:
-                transcript = alternatives[0].get("transcript", "")
+                alternative = alternatives[0]
+                if isinstance(alternative, dict) and "transcript" in alternative:
+                    transcript_field_present = True
+                transcript = alternative.get("transcript", "")
                 if transcript:
                     transcripts.append(str(transcript))
 
         if transcripts:
             return " ".join(transcripts).strip()
+        if transcript_field_present:
+            # Silence is a VALID result: Deepgram returns an empty transcript field
+            # for blank audio. Returning "" routes it down the calm "No transcription
+            # result" path like every other backend, instead of a scary error.
+            return ""
         raise SpeechToTextError("Deepgram response did not contain transcript text.")
 
     def _bool_value(self, value: bool) -> str:

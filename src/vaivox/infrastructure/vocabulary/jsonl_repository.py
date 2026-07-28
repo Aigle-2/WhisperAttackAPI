@@ -12,13 +12,18 @@ Default source may ship beside the app, while user additions/overrides and usage
 the per-user VAIVOX data directory. The adapter reads them at
 :meth:`JsonlVocabularyRepository.load` time, overlays user source on defaults, and joins
 usage on ``id``.
-All disk access degrades gracefully (logged, never raised) so a missing or malformed
-sidecar can never crash reconciliation — usage simply resets to "never used".
+All disk **reads** degrade gracefully (logged, never raised) so a missing or malformed
+sidecar can never crash reconciliation — usage simply resets to "never used". Mutating
+**writes** (``add`` / ``replace_entries`` / ``mutate``) raise
+:class:`~vaivox.domain.vocabulary.model.VocabularyPersistenceError` on failure so a
+caller never reports success for a write that never reached disk; only the best-effort
+usage stamping (``mark_used``) swallows a write failure with a warning.
 
 This adapter performs plain, immediate writes, serialized by an internal re-entrant
 lock: every public method (:meth:`JsonlVocabularyRepository.load`,
 :meth:`JsonlVocabularyRepository.add`, :meth:`JsonlVocabularyRepository.mark_used`,
-:meth:`JsonlVocabularyRepository.replace_entries`) holds the lock for its whole
+:meth:`JsonlVocabularyRepository.replace_entries`,
+:meth:`JsonlVocabularyRepository.mutate`) holds the lock for its whole
 read-modify-write, so concurrent writers (the control-server thread, API server
 threads, the Tk UI thread) cannot lose usage stamps or drop entries to a
 last-writer-wins race. Individual file writes additionally stay atomic
@@ -32,7 +37,7 @@ import json
 import logging
 import tempfile
 import threading
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from datetime import datetime
 from pathlib import Path
 
@@ -42,6 +47,7 @@ from vaivox.domain.vocabulary.model import (
     VocabularyEntry,
     VocabularyKind,
     VocabularyOrigin,
+    VocabularyPersistenceError,
 )
 
 _LOGGER = logging.getLogger(__name__)
@@ -92,6 +98,11 @@ class JsonlVocabularyRepository:
         Stamping spans every kind: an ``id`` is matched against whichever kind's source
         contains it. Unknown ids are ignored.
 
+        Usage stamping is best-effort by design (a lost stamp only weakens the LRU
+        recency signal): a persistence failure is logged and swallowed here, unlike
+        the mutating writes (``add`` / ``replace_entries`` / ``mutate``) which raise
+        :class:`~vaivox.domain.vocabulary.model.VocabularyPersistenceError`.
+
         Args:
             ids: The contributing entry ids.
             when: The match time to stamp.
@@ -109,15 +120,26 @@ class JsonlVocabularyRepository:
                 for entry_id in relevant:
                     current = usage.get(entry_id, UsageStats(last_used=when, hits=0))
                     usage[entry_id] = current.stamped(when)
-                self._write_usage(kind, usage)
+                try:
+                    self._write_usage(kind, usage)
+                except VocabularyPersistenceError as error:
+                    _LOGGER.warning("Usage stamp for %s not persisted: %s", kind.value, error)
 
     def add(self, entry: VocabularyEntry, when: datetime) -> None:
         """Append a new source ``entry`` and seed its usage at ``when``.
+
+        Re-adding an entry whose id already holds compatible content (same term,
+        case-insensitively — e.g. the startup re-migration replaying an unchanged
+        legacy entry) is skipped **silently**; the warning is reserved for a genuine
+        conflict — the same id already carrying *different* content.
 
         Args:
             entry: The new source entry.
             when: The creation time, written as the seed ``last_used`` so the grace
                 window protects the entry from immediate eviction.
+
+        Raises:
+            VocabularyPersistenceError: When the source or sidecar write fails.
         """
         with self._lock:
             existing = self._read_source(entry.kind)
@@ -125,18 +147,24 @@ class JsonlVocabularyRepository:
                 (index for index, other in enumerate(existing) if other.id == entry.id), None
             )
             if existing_index is not None:
-                merged = _merge_entries(existing[existing_index], entry)
-                if merged != existing[existing_index]:
+                current = existing[existing_index]
+                merged = _merge_entries(current, entry)
+                if merged != current:
                     existing[existing_index] = merged
                     self._write_effective_source(entry.kind, existing)
                     usage = self._read_usage(entry.kind)
                     usage.setdefault(entry.id, UsageStats(last_used=when, hits=0))
                     self._write_usage(entry.kind, usage)
                     return
+                if entry.term.casefold() == current.term.casefold():
+                    return  # identical / already-covered re-add: nothing to do, no noise
                 _LOGGER.warning(
-                    "Vocabulary entry '%s' already exists in %s; not re-adding.",
+                    "Vocabulary entry '%s' already exists in %s with different content "
+                    "(term '%s' vs '%s'); not overwriting.",
                     entry.id,
                     entry.kind.value,
+                    current.term,
+                    entry.term,
                 )
                 return
             user_entries = self._read_user_source(entry.kind)
@@ -161,6 +189,33 @@ class JsonlVocabularyRepository:
         with self._lock:
             self._write_effective_source(kind, [governed.entry for governed in kept_list])
             self._write_usage(kind, {governed.id: governed.usage for governed in kept_list})
+
+    def mutate(
+        self,
+        kind: VocabularyKind,
+        mutator: Callable[[list[GovernedEntry]], list[GovernedEntry] | None],
+    ) -> None:
+        """Atomically read-modify-write the entries of ``kind`` under the write lock.
+
+        Loads the governed entries, applies ``mutator``, and persists the returned
+        set — all while holding the internal re-entrant lock, so a concurrent
+        ``add`` / ``mark_used`` / ``mutate`` from another thread can never land
+        between the read and the write and be reverted (a lost-update race).
+
+        Args:
+            kind: The vocabulary to mutate.
+            mutator: Transformation of the loaded entries; returns the complete new
+                entry set to persist, or ``None`` to skip the write entirely.
+
+        Raises:
+            VocabularyPersistenceError: When the changed set could not be written.
+        """
+        with self._lock:
+            governed = self.load(kind)
+            changed = mutator(governed)
+            if changed is None:
+                return
+            self.replace_entries(kind, changed)
 
     # -- source (JSONL) ----------------------------------------------------------------
 
@@ -262,7 +317,13 @@ class JsonlVocabularyRepository:
     # -- shared write helper -----------------------------------------------------------
 
     def _atomic_write(self, path: Path, body: str) -> None:
-        """Write ``body`` to ``path`` via a temp file + replace (never partial on read)."""
+        """Write ``body`` to ``path`` via a temp file + replace (never partial on read).
+
+        Raises:
+            VocabularyPersistenceError: When the write fails. Silently downgrading
+                the failure to a log line would let callers (forget/add/learn)
+                report success for a write that never reached disk.
+        """
         try:
             path.parent.mkdir(parents=True, exist_ok=True)
             with tempfile.NamedTemporaryFile(
@@ -277,7 +338,7 @@ class JsonlVocabularyRepository:
                 tmp_path = Path(tmp.name)
             tmp_path.replace(path)
         except OSError as error:
-            _LOGGER.warning("Failed to write '%s': %s", path, error)
+            raise VocabularyPersistenceError(f"Failed to write '{path}': {error}") from error
 
 
 _EPOCH = datetime.fromtimestamp(0)
@@ -369,7 +430,14 @@ def _record_from_usage(stats: UsageStats) -> dict[str, object]:
 
 
 def _usage_from_record(record: object) -> UsageStats | None:
-    """Parse one sidecar record into :class:`UsageStats`, or ``None`` if malformed."""
+    """Parse one sidecar record into :class:`UsageStats`, or ``None`` if malformed.
+
+    Timestamps are normalized to the clock's frame at parse time: ``SystemClock.now()``
+    returns *naive local* time, so a timezone-aware sidecar value (e.g. a hand-edited
+    ``+00:00`` suffix) is converted to naive local. A single aware datetime would
+    otherwise make every naive/aware comparison in ``VocabularyGovernor.rank`` raise
+    ``TypeError`` on every governance pass, permanently disabling the LEARNED cap.
+    """
     if not isinstance(record, dict):
         return None
     raw_last_used = record.get("last_used")
@@ -380,5 +448,7 @@ def _usage_from_record(record: object) -> UsageStats | None:
         last_used = datetime.fromisoformat(raw_last_used)
     except ValueError:
         return None
+    if last_used.tzinfo is not None:
+        last_used = last_used.astimezone().replace(tzinfo=None)
     hits = raw_hits if isinstance(raw_hits, int) and not isinstance(raw_hits, bool) else 0
     return UsageStats(last_used=last_used, hits=hits)

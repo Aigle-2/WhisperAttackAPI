@@ -80,12 +80,22 @@ class RefreshVocabulary:
                 result.phrase_count,
                 result.keyterm_count,
             )
+            # Hot-apply before claiming success: a failed swap must never hide behind a
+            # green "vocabulary generated" line while the live snapper is still old.
+            try:
+                self._apply_phrase_index()
+            except Exception as error:
+                _LOGGER.exception("Generated VAICOM vocabulary could not be hot-applied.")
+                self._reporter.report(
+                    f"VAICOM vocabulary generated but not applied: {error}",
+                    StatusLevel.ERROR,
+                )
+                return result
             self._reporter.report(
                 f"VAICOM vocabulary generated: {result.phrase_count} phrases, "
                 f"{result.keyterm_count} keyterms",
                 StatusLevel.SUCCESS,
             )
-            self._apply_phrase_index()
         else:
             _LOGGER.info("VAICOM vocabulary not generated: %s.", result.reason)
             self._reporter.report(
@@ -213,9 +223,12 @@ class RefreshMissionVocabulary:
         previous_count = len(self._phrases)
         previous_keys = {phrase.lower() for phrase in self._phrases}
         new_count = sum(1 for phrase in snapshot.phrases if phrase.lower() not in previous_keys)
+        # Apply first, commit the change signature after: if the apply raises, the next
+        # poll must still see the snapshot as changed and retry — committing first would
+        # permanently suppress the re-application (no self-heal until the menu changes).
+        live_phrases = self._apply_mission_snapshot(snapshot)
         self._phrases = snapshot.phrases
         self._surfaces = snapshot.surfaces
-        live_phrases = self._apply_mission_snapshot(snapshot)
         mission_count = len(snapshot.phrases)
 
         if mission_count:

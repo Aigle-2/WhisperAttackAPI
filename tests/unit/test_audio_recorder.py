@@ -61,6 +61,44 @@ def test_stop_closes_partial_state(tmp_path) -> None:
     assert recorder.is_recording is False
 
 
+def test_second_start_while_recording_is_ignored(monkeypatch) -> None:
+    # BUG regression: a second start() used to truncate the in-progress file (SoundFile
+    # mode="w"), orphan the first InputStream (mic held), and interleave both streams
+    # into the new file. It must be a no-op while a recording is in progress.
+    streams = []
+    wave_files = []
+
+    def input_stream_factory(**_kwargs):
+        stream = FakeStream()
+        streams.append(stream)
+        return stream
+
+    def sound_file_factory(*_args, **_kwargs):
+        wave_file = FakeWaveFile()
+        wave_files.append(wave_file)
+        return wave_file
+
+    monkeypatch.setitem(
+        sys.modules, "sounddevice", SimpleNamespace(InputStream=input_stream_factory)
+    )
+    monkeypatch.setitem(sys.modules, "soundfile", SimpleNamespace(SoundFile=sound_file_factory))
+    recorder = SoundDeviceRecorder()
+
+    recorder.start()
+    assert recorder.is_recording is True
+    first_stream, first_wave_file = recorder._stream, recorder._wave_file
+
+    recorder.start()  # must not touch anything
+
+    assert len(streams) == 1
+    assert len(wave_files) == 1  # the in-progress file was never reopened/truncated
+    assert recorder._stream is first_stream
+    assert recorder._wave_file is first_wave_file
+    assert recorder.is_recording is True
+    assert first_stream.stopped is False
+    assert first_wave_file.closed is False
+
+
 def test_start_failure_closes_open_wave_file(monkeypatch) -> None:
     wave_file = FakeWaveFile()
 

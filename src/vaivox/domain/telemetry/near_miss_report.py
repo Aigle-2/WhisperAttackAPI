@@ -10,9 +10,11 @@ An event is **review-worthy** when it went down the VoiceAttack path and either 
 snapper abstained (a held-back near-miss) or the plugin confirmed no command matched.
 Events are grouped by the reconciled utterance; candidates are collected from the snap
 candidate and the recorded near-misses so the reviewer sees what the vocabulary *almost*
-covered. An utterance that also produced a positive match elsewhere in the window is
-flagged (``later_matched``) — usually a transient mis-hearing rather than a vocabulary
-gap.
+covered. An utterance whose **most recent failure is followed by a positive match** in
+the window is flagged (``later_matched``) — usually a transient mis-hearing rather than
+a vocabulary gap. A match that happened *before* the last failure does not set the flag:
+an utterance that matched early and then persistently regressed (menu rebuilt, entry
+evicted) is a real current gap, not a transient one.
 """
 
 from __future__ import annotations
@@ -55,8 +57,9 @@ class NearMissEntry:
         occurrences: How many review-worthy events the utterance produced.
         abstained: How many of those were snapper abstains.
         not_matched: How many were confirmed VoiceAttack not-matched replies.
-        later_matched: Whether the same utterance also produced a positive match in the
-            window (suggesting a transient mis-hearing, not a vocabulary gap).
+        later_matched: Whether the same utterance produced a positive match *after* its
+            last failure in the window (suggesting a transient mis-hearing, not a
+            vocabulary gap). A match preceding the last failure does not set the flag.
         best_candidate: The strongest candidate phrase seen, or ``None``.
         best_score: The score of ``best_candidate`` (0.0 when none).
         candidates: The top distinct candidates, most frequent first.
@@ -96,8 +99,14 @@ class _Accumulator:
     abstained: int = 0
     not_matched: int = 0
     last_raw_text: str = ""
+    #: Event index of the most recent review-worthy failure (events are scanned in
+    #: recording order, oldest first).
+    last_failure_index: int = -1
+    #: Keyed on the *normalized* candidate phrase so casing/whitespace variants merge.
     candidate_counts: dict[str, int] = field(default_factory=dict)
     candidate_scores: dict[str, float] = field(default_factory=dict)
+    #: normalized key -> first-seen raw phrase, for display.
+    candidate_display: dict[str, str] = field(default_factory=dict)
 
 
 def build_near_miss_report(
@@ -116,17 +125,17 @@ def build_near_miss_report(
         The aggregated report; empty when no event is review-worthy.
     """
     accumulators: dict[str, _Accumulator] = {}
-    matched_utterances: set[str] = set()
+    last_matched_index: dict[str, int] = {}
     scanned = 0
     review_worthy = 0
 
-    for event in events:
+    for index, event in enumerate(events):
         scanned += 1
         key = _normalize(event.command_text)
         if not key:
             continue
         if event.match is not None and event.match.matched:
-            matched_utterances.add(key)
+            last_matched_index[key] = index
             continue
         if event.destination != _VOICEATTACK:
             continue
@@ -138,6 +147,7 @@ def build_near_miss_report(
         accumulator = accumulators.setdefault(key, _Accumulator())
         accumulator.utterance = event.command_text
         accumulator.last_raw_text = event.raw_text
+        accumulator.last_failure_index = index
         # One event counts once, even when it is both an abstain AND a confirmed
         # not-matched reply (the abstained command was sent raw and still missed).
         accumulator.occurrences += 1
@@ -149,7 +159,7 @@ def build_near_miss_report(
 
     entries = sorted(
         (
-            _entry(key, accumulator, matched_utterances, max_candidates)
+            _entry(key, accumulator, last_matched_index, max_candidates)
             for key, accumulator in accumulators.items()
         ),
         key=lambda entry: (-entry.occurrences, -entry.best_score, entry.utterance),
@@ -176,26 +186,31 @@ def _collect_candidates(accumulator: _Accumulator, event: ReconciliationOutcome)
         if not key or key in seen_this_event:
             continue
         seen_this_event.add(key)
-        accumulator.candidate_counts[phrase] = accumulator.candidate_counts.get(phrase, 0) + 1
-        accumulator.candidate_scores[phrase] = max(
-            accumulator.candidate_scores.get(phrase, 0.0), score
-        )
+        # Aggregate on the normalized key so casing variants of the same candidate merge
+        # into one row; the first-seen raw form is kept for display.
+        accumulator.candidate_display.setdefault(key, phrase)
+        accumulator.candidate_counts[key] = accumulator.candidate_counts.get(key, 0) + 1
+        accumulator.candidate_scores[key] = max(accumulator.candidate_scores.get(key, 0.0), score)
 
 
 def _entry(
     key: str,
     accumulator: _Accumulator,
-    matched_utterances: set[str],
+    last_matched_index: dict[str, int],
     max_candidates: int,
 ) -> NearMissEntry:
-    """Freeze one accumulator into a report entry."""
+    """Freeze one accumulator into a report entry.
+
+    ``later_matched`` is order-sensitive: it is set only when the utterance's most
+    recent positive match landed *after* its last review-worthy failure.
+    """
     candidates = tuple(
         CandidateStats(
-            phrase=phrase,
+            phrase=accumulator.candidate_display[candidate_key],
             count=count,
-            best_score=round(accumulator.candidate_scores[phrase], 1),
+            best_score=round(accumulator.candidate_scores[candidate_key], 1),
         )
-        for phrase, count in sorted(
+        for candidate_key, count in sorted(
             accumulator.candidate_counts.items(),
             key=lambda item: (-item[1], -accumulator.candidate_scores[item[0]], item[0]),
         )[:max_candidates]
@@ -206,7 +221,7 @@ def _entry(
         occurrences=accumulator.occurrences,
         abstained=accumulator.abstained,
         not_matched=accumulator.not_matched,
-        later_matched=key in matched_utterances,
+        later_matched=last_matched_index.get(key, -1) > accumulator.last_failure_index,
         best_candidate=None if best is None else best.phrase,
         best_score=0.0 if best is None else best.best_score,
         candidates=candidates,

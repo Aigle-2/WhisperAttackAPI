@@ -451,7 +451,9 @@ class SimulateUtterance:
             text: The utterance text to simulate (as if it had been transcribed).
 
         Returns:
-            The :class:`RouteOutcome` for the dispatched command.
+            The :class:`RouteOutcome` for the dispatched command, or a
+            ``destination="none"`` outcome when reconciliation yields an empty
+            command (nothing is dispatched, mirroring the push-to-talk guard).
         """
         with self._activity.track():
             result = reconcile(
@@ -463,6 +465,16 @@ class SimulateUtterance:
                 _FUZZY_THRESHOLD,
                 learned_word_mappings=self._vocabulary.get_learned_word_mappings(),
             )
+            if not result.command_text:
+                # Same guard as the PTT flow: an empty reconciled command is never
+                # routed, so a simulate of "" cannot dispatch a blank VoiceAttack
+                # command or run the resolver/snapper on nothing.
+                _LOGGER.info("Simulated utterance produced no command; nothing dispatched.")
+                self._reporter.report(
+                    f"Simulated utterance: '{text}' produced no command; nothing dispatched",
+                    StatusLevel.DETAIL,
+                )
+                return RouteOutcome(destination="none", sent_text="", snap=None)
             outcome = route_command(
                 result,
                 surface_matcher=self._surface_matcher,
@@ -537,7 +549,7 @@ def _resolution_summary(
         reason_code=resolution.reason_code,
         reason=resolution.reason,
         menu_path=(
-            resolution.surface.dispatch_target.menu_path
+            resolution.surface.dispatch_target.menu_path or ()
             if resolution.surface is not None
             and isinstance(resolution.surface.dispatch_target, VaicomF10Action)
             else ()

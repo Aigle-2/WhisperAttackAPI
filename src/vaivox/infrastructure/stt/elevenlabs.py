@@ -135,12 +135,23 @@ class ElevenLabsBackend:
         return build_multipart_body(fields, audio_path)
 
     def _extract_text(self, payload: dict[str, Any]) -> str:
-        if "text" in payload:
-            return str(payload["text"])
+        text = payload.get("text")
+        if isinstance(text, str):
+            return text
 
+        # A non-string "text" (e.g. JSON null) must never be stringified into a
+        # literal command ("None" would pass the blank check and get dispatched).
         transcripts = payload.get("transcripts")
         if isinstance(transcripts, list):
-            return " ".join(str(transcript.get("text", "")) for transcript in transcripts).strip()
+            parts = (
+                transcript.get("text") for transcript in transcripts if isinstance(transcript, dict)
+            )
+            return " ".join(part for part in parts if isinstance(part, str)).strip()
+
+        if "text" in payload:
+            # The field exists but holds no usable text: treat it as silence so the
+            # flow takes the calm blank-audio path, matching the other backends.
+            return ""
 
         raise SpeechToTextError("ElevenLabs response did not contain transcript text.")
 

@@ -36,6 +36,16 @@ API_RESPONSES = [
     ),
 ]
 
+# Silence is a VALID result on every backend: an empty (or null / non-string)
+# transcript normalizes to Transcription("") — the calm blank-audio path — never a
+# raised error and never a stringified literal like "None".
+SILENT_API_RESPONSES = [
+    (OpenAIBackend, b'{"text": ""}'),
+    (ElevenLabsBackend, b'{"text": ""}'),
+    (ElevenLabsBackend, b'{"text": null}'),
+    (DeepgramBackend, b'{"results": {"channels": [{"alternatives": [{"transcript": ""}]}]}}'),
+]
+
 
 def make_config(tmp_path, settings):
     app_dir = tmp_path / "app"
@@ -170,3 +180,26 @@ def test_api_adapter_transcribe_returns_normalized_transcription(
 
     assert isinstance(result, Transcription)
     assert result.text == expected
+
+
+@pytest.mark.parametrize(("backend_cls", "response_bytes"), SILENT_API_RESPONSES)
+def test_api_adapter_silent_audio_returns_empty_transcription(
+    backend_cls, response_bytes, tmp_path, monkeypatch
+):
+    provider = backend_cls.provider_name
+    monkeypatch.setenv("VAIVOX_CONTRACT_KEY", "test-key")
+    config = make_config(
+        tmp_path,
+        f"stt_backend={provider}\n{provider}_api_key_env=VAIVOX_CONTRACT_KEY\n",
+    )
+    backend = backend_cls(config, FakeKeyterms())
+    backend.load()
+
+    audio = tmp_path / "audio.wav"
+    audio.write_bytes(b"RIFFdummy-audio")
+    monkeypatch.setattr(urllib_request, "urlopen", fake_urlopen_factory(response_bytes))
+
+    result = backend.transcribe(str(audio))
+
+    assert isinstance(result, Transcription)
+    assert result.text == ""

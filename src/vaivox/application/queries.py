@@ -134,7 +134,9 @@ class DryRunReconcile:
                     score=resolution.score,
                     reason_code=resolution.reason_code,
                     reason=resolution.reason,
-                    menu_path=target.menu_path if isinstance(target, VaicomF10Action) else (),
+                    menu_path=(
+                        (target.menu_path or ()) if isinstance(target, VaicomF10Action) else ()
+                    ),
                     intent=(
                         None
                         if surface is None or surface.semantics is None
@@ -220,7 +222,9 @@ class LiveMetrics:
     Attributes:
         total: The number of events aggregated.
         match: Events VoiceAttack matched to the expected command.
-        wrong_match: Events VoiceAttack matched to a different command.
+        wrong_match: Events VoiceAttack matched to a different command. Structurally
+            unreachable with the current echo-back plugin protocol (see
+            :func:`_is_expected_match`): 0 here is not evidence of correctness.
         not_found: Events VoiceAttack reported no match for.
         unknown: Events whose match outcome was never reported (no return channel).
         abstain: Events the snapper abstained on (a held-back near-miss).
@@ -306,6 +310,13 @@ def _is_expected_match(event: ReconciliationOutcome, outcome: MatchOutcome) -> b
     expectation: a matched command that VoiceAttack resolved to a *different* command is
     a wrong match. When the plugin does not report which command it resolved, a positive
     match is trusted as a true match.
+
+    Note:
+        With the current plugin protocol (ADR-0006) the return channel echoes the
+        *submitted* text verbatim as ``resolved_command``, so this comparison cannot
+        fail today — ``wrong_match`` is structurally unreachable and can only start
+        firing once a future provider reports the command VoiceAttack *actually*
+        matched. A ``wrong_match`` of 0 is therefore not evidence of correctness.
 
     Args:
         event: The recorded outcome (its ``sent_text`` is the dispatched command).

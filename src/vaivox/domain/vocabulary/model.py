@@ -23,6 +23,34 @@ from datetime import datetime, timedelta
 from enum import Enum
 
 
+class VocabularyPersistenceError(RuntimeError):
+    """A vocabulary write could not be persisted to durable storage.
+
+    Defined in the domain so the application layer can catch a persistence failure
+    without importing infrastructure (the dependency rule, ADR-0001). The storage
+    adapter raises it when a source/sidecar write fails, instead of silently
+    swallowing the error — a caller must never report success for a write that
+    never reached disk.
+    """
+
+
+def normalized_key(text: str) -> str:
+    """Return the shared comparison key for vocabulary terms and aliases.
+
+    Casefolds and collapses internal whitespace, so every collision/merge check
+    (learning proposals, the projection's curated-vs-learned collision drop,
+    duplicate-alias detection) compares surface forms the same way. Two aliases
+    that differ only in case or spacing are the *same* spoken alias.
+
+    Args:
+        text: The term or alias to normalize.
+
+    Returns:
+        The casefolded, whitespace-collapsed key.
+    """
+    return " ".join(text.casefold().split())
+
+
 class VocabularyOrigin(Enum):
     """Where a vocabulary entry came from, which governs whether it can be evicted.
 

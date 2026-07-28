@@ -7,6 +7,8 @@ file, malformed lines) against a tmp data dir so nothing touches the real per-us
 
 from __future__ import annotations
 
+import json
+
 from vaivox.application.ports import TelemetryReader
 from vaivox.domain.commands.model import DispatchOutcome
 from vaivox.domain.telemetry.model import (
@@ -149,3 +151,49 @@ def test_recent_skips_malformed_lines(tmp_path) -> None:
     assert outcomes[0].raw_text == "ok"
     assert outcomes[0].match is None
     assert outcomes[0].snap is None
+
+
+def _valid_line(raw: str) -> str:
+    return json.dumps(
+        {
+            "raw_text": raw,
+            "cleaned_text": raw,
+            "command_text": raw,
+            "sent_text": raw,
+            "destination": "voiceattack",
+        }
+    )
+
+
+def test_recent_survives_torn_multibyte_utf8_line(tmp_path) -> None:
+    # Regression: a crash mid-append can tear a multi-byte UTF-8 sequence (the sink
+    # writes ensure_ascii=False). The reader must degrade the torn line into a skipped
+    # malformed record — never raise UnicodeDecodeError out of recent().
+    log = tmp_path / TELEMETRY_FILE
+    torn = b'{"raw_text": "caf\xc3'  # first byte of a 2-byte sequence, then truncation
+    log.write_bytes(
+        _valid_line("first").encode("utf-8")
+        + b"\n"
+        + torn
+        + b"\n"
+        + _valid_line("second").encode("utf-8")
+        + b"\n"
+    )
+
+    outcomes = JsonlTelemetryReader(str(tmp_path)).recent(10)
+
+    assert [outcome.raw_text for outcome in outcomes] == ["first", "second"]
+
+
+def test_malformed_lines_do_not_consume_tail_slots(tmp_path) -> None:
+    # Regression: the tail window is over *valid records*, so a corrupt line between two
+    # valid ones must not shrink the returned window below the requested limit.
+    log = tmp_path / TELEMETRY_FILE
+    log.write_text(
+        "\n".join([_valid_line("first"), "corrupt {not json", _valid_line("second"), ""]),
+        encoding="utf-8",
+    )
+
+    outcomes = JsonlTelemetryReader(str(tmp_path)).recent(2)
+
+    assert [outcome.raw_text for outcome in outcomes] == ["first", "second"]

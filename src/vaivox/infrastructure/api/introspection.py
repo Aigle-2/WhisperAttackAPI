@@ -23,6 +23,7 @@ Endpoints:
 
 from __future__ import annotations
 
+import contextlib
 import json
 import logging
 import threading
@@ -122,6 +123,11 @@ class _IntrospectionHTTPServer(ThreadingHTTPServer):
 class _IntrospectionRequestHandler(BaseHTTPRequestHandler):
     """Route introspection requests to the query use cases."""
 
+    #: Socket timeout (seconds) so a client that declares a Content-Length and then
+    #: stalls cannot park the handler thread forever — the read raises and the
+    #: connection closes instead.
+    timeout = 10
+
     @property
     def _api(self) -> _IntrospectionHTTPServer:
         return cast("_IntrospectionHTTPServer", self.server)
@@ -161,7 +167,23 @@ class _IntrospectionRequestHandler(BaseHTTPRequestHandler):
         self.end_headers()
         self.wfile.write(body)
 
+    def _send_internal_error(self) -> None:
+        """Reply a generic JSON 500; the traceback goes to the log, never the body."""
+        # The client may already be gone (broken pipe); nothing left to send then.
+        with contextlib.suppress(OSError):
+            self._send_json(HTTPStatus.INTERNAL_SERVER_ERROR, {"error": "internal server error"})
+
     def do_GET(self) -> None:
+        try:
+            self._route_get()
+        except TimeoutError:
+            # Let the base class handle a stalled socket (close_connection + log).
+            raise
+        except Exception:
+            _LOGGER.exception("Introspection API: unhandled error serving GET %s", self.path)
+            self._send_internal_error()
+
+    def _route_get(self) -> None:
         if not self._authorized():
             self._send_json(HTTPStatus.UNAUTHORIZED, {"error": "unauthorized"})
             return
@@ -230,6 +252,16 @@ class _IntrospectionRequestHandler(BaseHTTPRequestHandler):
         return min(limit, MAX_RECONCILIATIONS_LIMIT)
 
     def do_POST(self) -> None:
+        try:
+            self._route_post()
+        except TimeoutError:
+            # Let the base class handle a stalled socket (close_connection + log).
+            raise
+        except Exception:
+            _LOGGER.exception("Introspection API: unhandled error serving POST %s", self.path)
+            self._send_internal_error()
+
+    def _route_post(self) -> None:
         if not self._authorized():
             self._drain_request_body()
             self._send_json(HTTPStatus.UNAUTHORIZED, {"error": "unauthorized"})

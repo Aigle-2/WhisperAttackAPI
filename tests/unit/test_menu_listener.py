@@ -485,6 +485,80 @@ def test_stale_overflow_marker_older_than_the_committed_revision_is_ignored() ->
     assert listener._last_datagram_monotonic == 0.0
 
 
+def test_replayed_stale_overflow_marker_after_a_commit_earns_no_liveness() -> None:
+    # BUG-3 regression: the warned-key dedup ran BEFORE the stale-revision check and the
+    # warned key was never reset on commit — a replayed (S, 5) marker matched the old key
+    # and stamped liveness, keeping a dead session's map alive past the TTL.
+    errors: list[str] = []
+    listener = MissionMenuListener(port=0, debounce_seconds=0, on_error=errors.append)
+    listener._handle_datagram(_overflow_marker(revision=5))
+    assert len(errors) == 1 and "too large" in errors[0]
+
+    listener._handle_datagram(_datagram([_entry("FLEX NORTH", 0)], revision=6))
+    assert listener.get_menu() == {"FLEX NORTH": 0}
+    listener._last_datagram_monotonic = 0.0
+
+    listener._handle_datagram(_overflow_marker(revision=5))  # replayed stale marker
+
+    assert listener._last_datagram_monotonic == 0.0  # no liveness credit
+    assert listener.get_menu() == {"FLEX NORTH": 0}  # no state regression either
+
+    listener._check_staleness(now=MENU_STALE_AFTER_SECONDS + 1.0)
+
+    assert listener.get_menu() == {}
+    assert any("link lost" in message for message in errors)
+
+
+def test_current_oversized_revision_heartbeat_still_refreshes_liveness_and_warns_once() -> None:
+    # The legitimate same-revision overflow heartbeat keeps working after the BUG-3
+    # reorder: dedup of the warning plus liveness credit for a CURRENT oversized revision.
+    errors: list[str] = []
+    listener = MissionMenuListener(port=0, debounce_seconds=0, on_error=errors.append)
+    listener._handle_datagram(_overflow_marker(revision=2))
+    listener._last_datagram_monotonic = 0.0
+
+    listener._handle_datagram(_overflow_marker(revision=2))  # 5s heartbeat re-send
+
+    assert listener._last_datagram_monotonic is not None
+    assert listener._last_datagram_monotonic > 0.0
+    assert len(errors) == 1 and "too large" in errors[0]
+
+
+def test_reordered_late_overflow_marker_keeps_the_newer_pending_snapshot() -> None:
+    # BUG-5 regression: a late marker with a revision between the committed and the
+    # pending snapshot's discarded the newer pending snapshot and regressed to overflow.
+    errors: list[str] = []
+    listener = MissionMenuListener(port=0, debounce_seconds=60, on_error=errors.append)
+    listener._handle_datagram(_datagram([_entry("OLD", 0)], revision=5))
+    listener._commit_pending()
+    assert listener.get_menu() == {"OLD": 0}
+    listener._handle_datagram(_datagram([_entry("NEW", 1)], revision=7))  # pending
+
+    listener._handle_datagram(_overflow_marker(revision=6))  # late, reordered
+
+    assert errors == []  # no overflow regression reported
+    listener._commit_pending()
+    assert listener.get_menu() == {"NEW": 1}  # the pending snapshot survived and committed
+    assert listener.get_health().error is None
+    listener.stop()
+
+
+def test_overflow_marker_newer_than_the_pending_snapshot_still_wins() -> None:
+    errors: list[str] = []
+    listener = MissionMenuListener(port=0, debounce_seconds=60, on_error=errors.append)
+    listener._handle_datagram(_datagram([_entry("OLD", 0)], revision=5))
+    listener._commit_pending()
+    listener._handle_datagram(_datagram([_entry("NEW", 1)], revision=7))  # pending
+
+    listener._handle_datagram(_overflow_marker(revision=8))
+
+    listener._commit_pending()  # the pending snapshot was discarded by the newer marker
+    assert listener.get_menu() == {}
+    assert listener.get_entries() == ()
+    assert len(errors) == 1 and "too large" in errors[0]
+    listener.stop()
+
+
 def test_colliding_session_stale_overflow_marker_lets_the_ttl_expire() -> None:
     errors: list[str] = []
     listener = MissionMenuListener(port=0, debounce_seconds=0, on_error=errors.append)
@@ -515,6 +589,92 @@ def test_overflow_marker_rewarns_after_a_ttl_invalidation() -> None:
     assert len(errors) == 3
     health = listener.get_health()
     assert health.error is not None and "too large" in health.error
+
+
+def test_immediate_snapshot_exposes_ambiguous_labels_in_health() -> None:
+    # BUG-4 regression: immediate ("loaded"/"reset") commits never copied the snapshot's
+    # ambiguous labels, so get_health() lied for them.
+    listener = MissionMenuListener(port=0, debounce_seconds=60)
+
+    listener._handle_datagram(
+        _datagram(
+            [_entry("CHECK IN", 2, ["ATC"]), _entry("CHECK IN", 9, ["Support"])],
+            phase="loaded",
+        )
+    )
+
+    assert listener.get_menu() == {}  # the ambiguous label stays out of the dispatch map
+    assert [(entry.label, entry.action_index) for entry in listener.get_entries()] == [
+        ("CHECK IN", 2),
+        ("CHECK IN", 9),
+    ]
+    assert listener.get_health().ambiguous_labels == ("CHECK IN",)
+    listener.stop()
+
+
+def _scanner_marker(session: str = "dcs-session-1") -> bytes:
+    return json.dumps(
+        {
+            "type": "vaivox.f10menu",
+            "protocol": MENU_PROTOCOL_VERSION,
+            "kind": "scanner_unavailable",
+            "session": session,
+        }
+    ).encode("utf-8")
+
+
+def test_scanner_unavailable_marker_warns_once_per_session() -> None:
+    # BUG-6: the v11 hook reports a scanner it could never install (VAICOM absent), so
+    # the dead menu link is loud instead of silent for the whole DCS run.
+    errors: list[str] = []
+    updates: list[int] = []
+    listener = MissionMenuListener(
+        port=0, debounce_seconds=0, on_update=updates.append, on_error=errors.append
+    )
+
+    listener._handle_datagram(_scanner_marker())
+    listener._handle_datagram(_scanner_marker())
+
+    assert len(errors) == 1 and "scanner inactive" in errors[0]
+    health = listener.get_health()
+    assert health.error is not None and "VAICOM not detected" in health.error
+    assert health.runtime_confirmed is False
+    assert listener.get_menu() == {}
+    assert updates == []  # diagnostic only: no map mutation is signalled
+    assert listener._last_datagram_monotonic is None  # never earns liveness credit
+
+    listener._handle_datagram(_scanner_marker(session="dcs-session-2"))
+    assert len(errors) == 2  # a new hook session may warn again
+
+
+def test_scanner_unavailable_warning_clears_when_a_snapshot_commits() -> None:
+    listener = MissionMenuListener(port=0, debounce_seconds=0)
+    listener._handle_datagram(_scanner_marker())
+    assert listener.get_health().error is not None
+
+    listener._handle_datagram(_datagram([_entry("FLEX NORTH", 0)]))
+
+    assert listener.get_menu() == {"FLEX NORTH": 0}
+    assert listener.get_health().error is None
+
+
+def test_malformed_scanner_marker_is_ignored() -> None:
+    errors: list[str] = []
+    listener = MissionMenuListener(port=0, debounce_seconds=0, on_error=errors.append)
+
+    listener._handle_datagram(
+        json.dumps(
+            {
+                "type": "vaivox.f10menu",
+                "protocol": MENU_PROTOCOL_VERSION,
+                "kind": "scanner_unavailable",
+                "session": "",
+            }
+        ).encode("utf-8")
+    )
+
+    assert errors == []
+    assert listener.get_health().error is None
 
 
 def test_malformed_overflow_marker_is_ignored() -> None:

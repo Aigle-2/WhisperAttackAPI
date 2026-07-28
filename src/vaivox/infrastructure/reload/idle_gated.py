@@ -73,8 +73,7 @@ class IdleGatedSwap[T]:
     def request_swap(self, value: T, announce: bool = True) -> bool:
         """Stage ``value`` and apply it immediately if idle, else defer to the next read.
 
-        The latest staged value wins: requesting again before an apply replaces the
-        pending value, so an older regeneration never clobbers a newer one.
+        Equivalent to :meth:`stage` followed by :meth:`checkpoint`.
 
         Args:
             value: The replacement to make live at the next idle checkpoint.
@@ -84,13 +83,45 @@ class IdleGatedSwap[T]:
             ``True`` if the swap was applied now (idle), ``False`` if it was staged for the
             next idle checkpoint.
         """
+        self.stage(value, announce)
+        return self.checkpoint()
+
+    def stage(self, value: T, announce: bool = True) -> None:
+        """Stage ``value`` without attempting to apply it.
+
+        The latest staged value wins: staging again before an apply replaces the
+        pending value, so an older regeneration never clobbers a newer one. The
+        announce flag is *sticky-true*: if an announced swap is pending and a silent
+        replacement (``announce=False``) supersedes it, the eventual apply still
+        announces — the replacement was built from the same (or newer) inputs, so
+        swallowing the pending notification would hide a real vocabulary change.
+
+        Args:
+            value: The replacement to make live at the next idle checkpoint.
+            announce: Whether the observer should be notified when this swap applies.
+        """
         with self._lock:
+            self._pending_announce = announce or (
+                self._pending is not None and self._pending_announce
+            )
             self._pending = value
-            self._pending_announce = announce
-            applied, should_announce = self._apply_pending_if_idle_locked()
-            current = self._current
-        if applied and should_announce:
-            self._announce(current)
+
+    def checkpoint(self) -> bool:
+        """Apply the staged value now if idle; the eager counterpart to the lazy read.
+
+        Production wires this to the moment the idle gate opens (the last in-flight
+        utterance finishing), so a swap staged mid-utterance lands immediately after —
+        without waiting for the next read, which in the routing path only ever happens
+        while the gate is closed again.
+
+        Returns:
+            ``True`` if a staged value was applied by this call, ``False`` otherwise.
+        """
+        with self._lock:
+            applied, announce = self._apply_pending_if_idle_locked()
+            value = self._current
+        if applied and announce:
+            self._announce(value)
         return applied
 
     def _apply_pending_if_idle_locked(self) -> tuple[bool, bool]:

@@ -41,6 +41,13 @@ def test_sort_commands_dedupes_case_insensitively_keeping_first_casing():
     assert sort_commands(commands) == ["Action CHECK IN", "RTB"]
 
 
+def test_sort_commands_dedupes_by_casefold_not_lower():
+    # "ß".lower() == "ß" but "ß".casefold() == "ss": with a lower()-keyed dedup these
+    # were kept as two phrases while sort_command_entries merged them by casefold,
+    # emitting the merged entry twice. The keys must agree (casefold).
+    assert sort_commands(["Straße", "STRASSE"]) == ["Straße"]
+
+
 def test_sort_commands_drops_blank_and_whitespace_entries():
     commands = ["  ", "", "  Push Pontiac  ", "Abort"]
 
@@ -63,6 +70,22 @@ def test_filter_commands_matches_substring_case_insensitively_in_order():
 
 def test_filter_commands_no_match_returns_empty():
     assert filter_commands(["Abort", "RTB"], "zzz") == []
+
+
+def test_sort_command_entries_emits_a_casefold_equal_pair_exactly_once():
+    # BUG regression: sort_commands deduped by lower() while the merge keyed on
+    # casefold(); for "ß"/"SS" pairs the merged entry was emitted twice.
+    entries = [
+        CommandCatalogEntry("Straße", aircraft=("F-4E",)),
+        CommandCatalogEntry("STRASSE", groups=("Ground Crew",)),
+    ]
+
+    sorted_entries = sort_command_entries(entries)
+
+    assert [entry.phrase for entry in sorted_entries] == ["Straße"]
+    merged = sorted_entries[0]
+    assert merged.aircraft == ("F-4E",)
+    assert merged.groups == ("Ground Crew",)
 
 
 def test_sort_command_entries_keeps_metadata_while_deduping():

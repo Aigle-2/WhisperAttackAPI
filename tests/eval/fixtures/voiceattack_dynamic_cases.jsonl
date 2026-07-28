@@ -31,3 +31,9 @@
 # complete structural instantiation of "Chaff Program [1..5]" — the mission doAction
 # must win, never the VoiceAttack rewrite.
 {"raw_stt": "Chaff program 3", "expected_command": "CHAFF PROGRAM 3", "expected_target_kind": "vaicom_f10_action", "tags": ["mission_f10", "dynamic_pattern", "f10_priority", "not_hijacked"]}
+# Structural priority (ADR-0012): "chaff program 4" is a complete structural
+# instantiation of "Chaff Program [1..5]"; the live menu exposes only the embedded
+# distractor "CHAFF PROGRAM" (plus the non-matching exact "CHAFF PROGRAM 3"). An
+# inferred embedded/fuzzy F10 hit must never preempt the structural VoiceAttack
+# dispatch — only a whole-query exact live label may.
+{"raw_stt": "Chaff program 4", "expected_command": "Chaff Program 4", "tags": ["dynamic_pattern", "complete", "structural_priority", "embedded_distractor"]}

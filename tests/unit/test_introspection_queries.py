@@ -66,6 +66,11 @@ class FakeVocabularyRepository:
     def load(self, kind):
         return list(self._entries.get(kind, []))
 
+    def mutate(self, kind, mutator):
+        changed = mutator(self.load(kind))
+        if changed is not None:
+            self._entries[kind] = list(changed)
+
 
 class FakeReconciliationVocabulary:
     def get_word_mappings(self):
@@ -107,7 +112,8 @@ def test_dry_run_adds_surface_alias_path_and_reason_diagnostics():
 
     assert result.resolution is not None
     assert result.resolution.decision == "resolved"
-    assert result.resolution.matched_alias == "request engine start"
+    # The verbatim embedded alias wins before intent inference (ADR-0012 phase order).
+    assert result.resolution.matched_alias == "Request To Start Engines"
     assert result.resolution.menu_path == ("AI ATC", "Ground")
     assert result.resolution.intent == "engine_start"
     assert result.resolution.agency == "ground"

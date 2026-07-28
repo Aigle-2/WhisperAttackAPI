@@ -7,6 +7,8 @@ real VAICOM install (the adapter's own discovery/staleness lives in its test).
 
 from __future__ import annotations
 
+import pytest
+
 from vaivox.application.ports import (
     MissionVocabularyDiagnostics,
     MissionVocabularySnapshot,
@@ -266,6 +268,51 @@ def test_mission_vocabulary_verbose_logging_off_is_silent_about_pull_detail():
     RefreshMissionVocabulary(source, reporter, lambda snapshot: len(snapshot.phrases)).execute()
 
     assert not any("Mission F10 pull:" in message for message in reporter.messages())
+
+
+def test_mission_vocabulary_retries_the_apply_after_a_failed_pass():
+    # The change signature must commit AFTER the apply: a transient apply failure would
+    # otherwise mark the snapshot as seen and suppress re-application until the DCS menu
+    # actually changes (self-heal dead for the rest of the mission).
+    reporter = FakeReporter()
+    snapshot = MissionVocabularySnapshot(("Action CHECK IN",), source="log")
+    source = FakeMissionSource([snapshot, snapshot])
+    attempts: list[tuple[str, ...]] = []
+
+    def failing_then_ok(snap):
+        attempts.append(snap.phrases)
+        if len(attempts) == 1:
+            raise RuntimeError("reload blew up")
+        return len(snap.phrases)
+
+    use_case = RefreshMissionVocabulary(source, reporter, failing_then_ok)
+
+    with pytest.raises(RuntimeError):
+        use_case.execute()  # the poll loop's catch-all handles it in production
+
+    retried = use_case.execute()  # identical snapshot: must still be seen as changed
+
+    assert attempts == [("Action CHECK IN",), ("Action CHECK IN",)]
+    assert retried.changed is True
+
+
+def test_generation_reports_error_and_no_success_when_the_apply_fails():
+    gen_result = VocabularyGenerationResult(
+        generated=True, reason="generated", keyterm_count=42, phrase_count=100, source="C:/VAICOM"
+    )
+    generator = FakeGenerator(stale=True, result=gen_result)
+    reporter = FakeReporter()
+
+    def failing_apply() -> int:
+        raise RuntimeError("swap failed")
+
+    result = RefreshVocabulary(generator, reporter, failing_apply).execute()
+
+    assert result is gen_result  # the generation itself did happen
+    assert not any(level is StatusLevel.SUCCESS for _message, level in reporter.lines)
+    assert any(
+        level is StatusLevel.ERROR and "not applied" in message for message, level in reporter.lines
+    )
 
 
 def test_mission_vocabulary_reports_only_the_newly_pulled_command_count():

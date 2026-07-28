@@ -31,6 +31,11 @@ from vaivox.application.queries import (
     DryRunReconcile,
     ListRecentReconciliations,
 )
+from vaivox.infrastructure.api.introspection import (
+    DEFAULT_NEAR_MISS_WINDOW,
+    MAX_NEAR_MISS_WINDOW,
+    MAX_RECONCILIATIONS_LIMIT,
+)
 
 if TYPE_CHECKING:
     from mcp.server.fastmcp import FastMCP
@@ -70,7 +75,12 @@ class IntrospectionTools:
         return asdict(self._dry_run.execute(text))
 
     def recent_reconciliations(self, limit: int = DEFAULT_RECENT_LIMIT) -> dict[str, Any]:
-        """Return the last ``limit`` recorded reconciliation events (oldest first)."""
+        """Return the last ``limit`` recorded reconciliation events (oldest first).
+
+        ``limit`` is clamped to ``[1, MAX_RECONCILIATIONS_LIMIT]`` — the same upper
+        bound the HTTP API applies to ``GET /reconciliations``.
+        """
+        limit = max(1, min(limit, MAX_RECONCILIATIONS_LIMIT))
         return asdict(self._recent_reconciliations.execute(limit))
 
     def metrics(self) -> dict[str, Any]:
@@ -81,10 +91,16 @@ class IntrospectionTools:
         """Return loaded vocabulary entries + usage stats, grouped by kind."""
         return asdict(self._describe_vocabulary.execute())
 
-    def near_misses(self, window: int = 1000) -> dict[str, Any]:
-        """Return the aggregated near-miss review report over recent telemetry."""
+    def near_misses(self, window: int = DEFAULT_NEAR_MISS_WINDOW) -> dict[str, Any]:
+        """Return the aggregated near-miss review report over recent telemetry.
+
+        ``window`` is clamped to ``[1, MAX_NEAR_MISS_WINDOW]`` — the same upper bound
+        the HTTP API applies to ``GET /near-misses`` — so a negative window never
+        silently yields an empty report.
+        """
         if self._near_miss_report is None:
             return {"scanned": 0, "review_worthy": 0, "entries": []}
+        window = max(1, min(window, MAX_NEAR_MISS_WINDOW))
         return asdict(self._near_miss_report.execute(window))
 
 

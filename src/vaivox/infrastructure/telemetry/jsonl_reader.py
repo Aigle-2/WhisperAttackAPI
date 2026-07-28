@@ -63,24 +63,34 @@ class JsonlTelemetryReader:
         """
         if limit <= 0:
             return []
-        recent_lines = self._tail_lines(limit)
-        outcomes: list[ReconciliationOutcome] = []
-        for line in recent_lines:
-            outcome = _outcome_from_line(line)
-            if outcome is not None:
-                outcomes.append(outcome)
-        return outcomes
+        return self._tail_outcomes(limit)
 
-    def _tail_lines(self, limit: int) -> list[str]:
-        """Return the last ``limit`` non-empty lines of the log, oldest first."""
+    def _tail_outcomes(self, limit: int) -> list[ReconciliationOutcome]:
+        """Return the last ``limit`` valid outcomes of the log, oldest first.
+
+        Each line is parsed while scanning so a malformed line never occupies a slot of
+        the bounded tail window — ``limit`` corrupt lines cannot shrink the returned
+        window while older valid records exist. Memory stays bounded: one line is parsed
+        at a time and only up to ``limit`` reconstructed outcomes are retained.
+
+        The file is decoded with ``errors="replace"`` so a torn multi-byte UTF-8
+        sequence (e.g. a crash mid-append; the sink writes ``ensure_ascii=False``)
+        degrades into a line that fails JSON parsing and is skipped like any other
+        malformed record, instead of raising ``UnicodeDecodeError`` out of every read.
+        """
         if not self._path.is_file():
             return []
         try:
-            with open(self._path, encoding="utf-8") as file:
-                tail: deque[str] = deque(
-                    (line for raw in file if (line := raw.strip())), maxlen=limit
-                )
-        except OSError as error:
+            with open(self._path, encoding="utf-8", errors="replace") as file:
+                tail: deque[ReconciliationOutcome] = deque(maxlen=limit)
+                for raw in file:
+                    line = raw.strip()
+                    if not line:
+                        continue
+                    outcome = _outcome_from_line(line)
+                    if outcome is not None:
+                        tail.append(outcome)
+        except (OSError, ValueError) as error:
             _LOGGER.warning("Failed to read telemetry log '%s': %s", self._path, error)
             return []
         return list(tail)

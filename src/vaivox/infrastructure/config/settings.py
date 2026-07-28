@@ -8,6 +8,7 @@ port. Default values ship with the app; user overrides live in the per-user
 from __future__ import annotations
 
 import logging
+import math
 import os
 from collections.abc import Mapping
 from ipaddress import ip_address
@@ -25,6 +26,8 @@ _SETTINGS_FILE = "settings.cfg"
 _REDACTED = "<redacted>"
 _SENSITIVE_KEY_PARTS = ("api_key", "secret", "token", "password")
 _LOCALHOST_NAMES = {"localhost"}
+_TRUE_TOKENS = frozenset({"1", "true", "yes", "y", "on"})
+_FALSE_TOKENS = frozenset({"0", "false", "no", "n", "off"})
 
 
 class ConfigurationError(Exception):
@@ -198,16 +201,36 @@ class VaivoxConfiguration:
         """Return configuration values with sensitive local settings redacted."""
         return _redact_configuration(self.config)
 
+    def _lookup(self, key: str) -> str | None:
+        """Return the stored value for ``key``, treating empty/blank values as missing.
+
+        A blanked line (``key=``) in ``settings.cfg`` means "use the default", so an
+        empty or whitespace-only value is reported as absent rather than as ``""``.
+        """
+        value = self.config.get(key)
+        if value is None or not value.strip():
+            return None
+        return value
+
     def get_setting(self, key: str, default: str = "") -> str:
         """Return a raw string configuration setting."""
-        return self.config.get(key, default)
+        value = self._lookup(key)
+        return default if value is None else value
 
     def get_bool_setting(self, key: str, default: bool = False) -> bool:
-        """Return a boolean configuration setting."""
-        value = self.config.get(key)
+        """Return a boolean configuration setting, fallback-safe on unrecognized values."""
+        value = self._lookup(key)
         if value is None:
             return default
-        return value.strip().lower() in ("1", "true", "yes", "y", "on")
+        normalized = value.strip().lower()
+        if normalized in _TRUE_TOKENS:
+            return True
+        if normalized in _FALSE_TOKENS:
+            return False
+        logging.warning(
+            "Invalid boolean value for '%s': %s. Using default %s.", key, value, default
+        )
+        return default
 
     def get_int_setting(
         self,
@@ -217,7 +240,7 @@ class VaivoxConfiguration:
         max_value: int | None = None,
     ) -> int:
         """Return an integer configuration setting, bounded and fallback-safe."""
-        value = self.config.get(key)
+        value = self._lookup(key)
         if value is None:
             return default
         try:
@@ -255,7 +278,7 @@ class VaivoxConfiguration:
         max_value: float | None = None,
     ) -> float:
         """Return a float configuration setting, bounded and fallback-safe."""
-        value = self.config.get(key)
+        value = self._lookup(key)
         if value is None:
             return default
         try:
@@ -263,6 +286,11 @@ class VaivoxConfiguration:
         except ValueError:
             logging.warning(
                 "Invalid float value for '%s': %s. Using default %s.", key, value, default
+            )
+            return default
+        if not math.isfinite(parsed):
+            logging.warning(
+                "Non-finite float value for '%s': %s. Using default %s.", key, value, default
             )
             return default
         if min_value is not None and parsed < min_value:
@@ -287,33 +315,36 @@ class VaivoxConfiguration:
 
     def get_provider_setting(self, provider: str, key: str, default: str = "") -> str:
         """Return a provider-specific setting, falling back to a generic ``stt_*`` one."""
-        return self.config.get(f"{provider}_{key}", self.config.get(f"stt_{key}", default))
+        value = self._lookup(f"{provider}_{key}")
+        if value is None:
+            value = self._lookup(f"stt_{key}")
+        return default if value is None else value
 
     def get_provider_bool(self, provider: str, key: str, default: bool = False) -> bool:
         """Return a provider-specific boolean setting."""
         provider_key = f"{provider}_{key}"
-        if provider_key in self.config:
+        if self._lookup(provider_key) is not None:
             return self.get_bool_setting(provider_key, default)
         return self.get_bool_setting(f"stt_{key}", default)
 
     def get_provider_int(self, provider: str, key: str, default: int) -> int:
         """Return a provider-specific integer setting."""
         provider_key = f"{provider}_{key}"
-        if provider_key in self.config:
+        if self._lookup(provider_key) is not None:
             return self.get_int_setting(provider_key, default)
         return self.get_int_setting(f"stt_{key}", default)
 
     def get_stt_backend(self) -> str:
         """Return the speech-to-text backend provider to use."""
-        return self.config.get("stt_backend", "faster_whisper").strip().lower()
+        return self.get_setting("stt_backend", "faster_whisper").strip().lower()
 
     def get_stt_language(self) -> str:
         """Return the language hint used for transcription."""
-        return self.config.get("stt_language", "en")
+        return self.get_setting("stt_language", "en")
 
     def get_stt_prompt(self) -> str:
         """Return an optional prompt for backends that support textual context."""
-        return self.config.get("stt_prompt", "").strip()
+        return self.get_setting("stt_prompt", "").strip()
 
     def get_stt_timeout_seconds(self) -> int:
         """Return the timeout for API-backed transcription requests."""
@@ -321,11 +352,11 @@ class VaivoxConfiguration:
 
     def get_whisper_model(self) -> str:
         """Return the Whisper model to use for speech-to-text."""
-        return self.config.get("whisper_model", "small.en")
+        return self.get_setting("whisper_model", "small.en")
 
     def get_whisper_device(self) -> str:
         """Return the device used for speech-to-text (GPU or CPU, defaults to GPU)."""
-        return self.config.get("whisper_device", "GPU")
+        return self.get_setting("whisper_device", "GPU")
 
     def get_whisper_compute_type(self) -> str:
         """Return the compute type used when loading the Whisper model.
@@ -334,7 +365,7 @@ class VaivoxConfiguration:
         to ``default`` which for Whisper models is float16. See
         https://opennmt.net/CTranslate2/quantization.html#quantize-on-model-loading.
         """
-        return self.config.get("whisper_compute_type", "default")
+        return self.get_setting("whisper_compute_type", "default")
 
     def get_whisper_core_type(self) -> str:
         """Return the GPU core type used for the compute type.
@@ -342,15 +373,15 @@ class VaivoxConfiguration:
         Tensor cores are available on devices with compute capability 7.0 or higher;
         ``tensor`` or ``standard``, defaults to ``tensor``.
         """
-        return self.config.get("whisper_core_type", "tensor")
+        return self.get_setting("whisper_core_type", "tensor")
 
     def get_theme(self) -> str:
         """Return the configured UI theme name (``default``, ``dark``, or ``light``)."""
-        return self.config.get("theme", _DEFAULT_THEME)
+        return self.get_setting("theme", _DEFAULT_THEME)
 
     def get_voiceattack_host(self) -> str:
         """Return the IP address of the machine running VoiceAttack (default localhost)."""
-        host = self.config.get("voiceattack_host", VAIVOX.voiceattack_host)
+        host = self.get_setting("voiceattack_host", VAIVOX.voiceattack_host)
         if not _is_loopback_host(host):
             logging.warning(
                 "voiceattack_host is set to a non-local address (%s). VAIVOX commands "
@@ -371,7 +402,7 @@ class VaivoxConfiguration:
         This is VAICOM's own UDP endpoint, not a VAIVOX-owned port; live F10 actions are
         fired to it via ``doAction`` rather than through the VoiceAttack command profile.
         """
-        return self.config.get("vaicom_f10_host", DEFAULT_VAICOM_F10_HOST)
+        return self.get_setting("vaicom_f10_host", DEFAULT_VAICOM_F10_HOST)
 
     def get_vaicom_f10_port(self) -> int:
         """Return the UDP port VAICOM receives F10 actions on (default ``33491``, ADR-0012)."""
@@ -391,7 +422,7 @@ class VaivoxConfiguration:
 
     def get_control_host(self) -> str:
         """Return the localhost bind host for the inbound control socket."""
-        return self.config.get("control_host", VAIVOX.control_host)
+        return self.get_setting("control_host", VAIVOX.control_host)
 
     def get_control_port(self) -> int:
         """Return the inbound control socket port."""
@@ -401,7 +432,7 @@ class VaivoxConfiguration:
 
     def get_api_host(self) -> str:
         """Return the localhost bind host for the introspection API."""
-        return self.config.get("api_host", VAIVOX.api_host)
+        return self.get_setting("api_host", VAIVOX.api_host)
 
     def get_api_port(self) -> int:
         """Return the introspection API port."""

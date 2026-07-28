@@ -15,13 +15,21 @@ projection port.
 
 from __future__ import annotations
 
+import logging
 import re
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from datetime import datetime
 
 from vaivox.application.ports import VocabularyRepository
-from vaivox.domain.vocabulary.model import VocabularyEntry, VocabularyKind, VocabularyOrigin
+from vaivox.domain.vocabulary.model import (
+    VocabularyEntry,
+    VocabularyKind,
+    VocabularyOrigin,
+    VocabularyPersistenceError,
+)
+
+_LOGGER = logging.getLogger(__name__)
 
 _SLUG_RE = re.compile(r"[^a-z0-9]+")
 
@@ -50,9 +58,12 @@ def legacy_to_entries(
     """Convert the legacy flat vocabulary into structured entries (pure, deterministic).
 
     Fuzzy words become one ``FUZZY_WORD`` entry each. Word mappings are grouped by
-    replacement, so every alias of one replacement collapses into a single ``WORD_MAPPING``
-    entry with the replacement as ``term`` and the aliases sorted. Ids are slugs of the term,
-    de-duplicated within each kind; every entry is ``DEFAULT`` origin (curated, protected).
+    replacement **case-insensitively** (first-seen casing wins), so every alias of one
+    replacement collapses into a single ``WORD_MAPPING`` entry with the replacement as
+    ``term`` and the aliases sorted — two legacy locations spelling the same replacement
+    with different casing can no longer produce duplicate ``-2``-suffixed entries. Ids are
+    slugs of the term, de-duplicated within each kind; every entry is ``DEFAULT`` origin
+    (curated, protected).
 
     Args:
         word_mappings: The legacy ``alias -> replacement`` mapping.
@@ -77,16 +88,19 @@ def legacy_to_entries(
             )
         )
 
-    grouped: dict[str, list[str]] = {}
+    grouped: dict[str, tuple[str, list[str]]] = {}
     for raw_alias, raw_replacement in word_mappings.items():
         term = raw_replacement.strip()
         alias = raw_alias.strip()
         if not term or not alias:
             continue
-        grouped.setdefault(term, []).append(alias)
+        key = term.casefold()
+        if key not in grouped:
+            grouped[key] = (term, [])
+        grouped[key][1].append(alias)
 
     mapping_ids: set[str] = set()
-    for term, aliases in grouped.items():
+    for term, aliases in grouped.values():
         entries.append(
             VocabularyEntry(
                 id=_unique_id(_slug(term), mapping_ids),
@@ -108,8 +122,12 @@ def migrate_legacy_vocabulary(
 ) -> MigrationReport:
     """Seed the structured JSONL source from the legacy vocabulary (idempotent by id).
 
-    Each converted entry is added through the repository, which skips ids already present —
-    so re-running the migration never duplicates entries.
+    Each converted entry is added through the repository, which merges/skips ids already
+    present — so re-running the migration (every startup) never duplicates entries. An
+    unchanged re-run is **silent per entry**: one summary log line reports how many
+    entries were new versus already present, instead of one warning per unchanged entry
+    per boot. A persistence failure aborts the seeding with a warning (the migration is
+    a best-effort startup upgrade, never fatal).
 
     Args:
         word_mappings: The legacy ``alias -> replacement`` mapping.
@@ -121,8 +139,23 @@ def migrate_legacy_vocabulary(
         A :class:`MigrationReport` of how many entries were produced per kind.
     """
     entries = legacy_to_entries(word_mappings, fuzzy_words)
-    for entry in entries:
-        repository.add(entry, when)
+    existing_ids = {
+        kind: {governed.id for governed in repository.load(kind)}
+        for kind in {entry.kind for entry in entries}
+    }
+    new_count = sum(1 for entry in entries if entry.id not in existing_ids[entry.kind])
+    try:
+        for entry in entries:
+            repository.add(entry, when)
+    except VocabularyPersistenceError as error:
+        _LOGGER.warning("Vocabulary migration could not persist its entries: %s", error)
+    if entries:
+        _LOGGER.info(
+            "Vocabulary migration: %d legacy entrie(s) (%d new, %d already present).",
+            len(entries),
+            new_count,
+            len(entries) - new_count,
+        )
     fuzzy = sum(1 for entry in entries if entry.kind is VocabularyKind.FUZZY_WORD)
     mappings = sum(1 for entry in entries if entry.kind is VocabularyKind.WORD_MAPPING)
     return MigrationReport(fuzzy_words=fuzzy, word_mappings=mappings)

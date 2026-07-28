@@ -61,6 +61,9 @@ def _load_live_menu() -> list[CommandSurface]:
         "Request Takeoff": ("AI_ATC", "Nellis AFB", "Tower"),
         "Check in": ("AI_ATC", "Nellis AFB", "Departure"),
         "Repeat last transmission": ("AI_ATC", "Nellis AFB", "Other Agency"),
+        "Request Runway Crossing": ("AI_ATC", "Nellis AFB", "Tower"),
+        "Full Stop": ("AI_ATC", "Nellis AFB", "Tower"),
+        "FORGE 4": ("AI_ATC", "Nellis AFB", "Clearance", "Departure"),
     }
     return [
         CommandSurface(

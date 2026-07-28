@@ -88,12 +88,27 @@ class FakeTelemetryReader:
         return list(self._outcomes[-limit:])
 
 
+class ExplodingTelemetryReader:
+    def recent(self, limit):
+        raise RuntimeError("telemetry backend exploded")
+
+
+class ExplodingSimulate:
+    def execute(self, text):
+        raise RuntimeError("simulate exploded")
+
+
 class FakeVocabularyRepository:
     def __init__(self, entries=None):
         self._entries = entries or {}
 
     def load(self, kind):
         return list(self._entries.get(kind, []))
+
+    def mutate(self, kind, mutator):
+        changed = mutator(self.load(kind))
+        if changed is not None:
+            self._entries[kind] = list(changed)
 
 
 class FakeRefreshVocabulary:
@@ -532,6 +547,47 @@ def test_simulate_action_dispatches_and_returns_route_when_enabled():
     assert payload["sent_text"] == "Texaco Request"
     assert payload["snap"] is None
     assert simulate.texts == ["texaco request"]  # the use case actually ran
+
+
+def test_unexpected_get_error_returns_json_500_without_traceback():
+    # Regression: an exception out of a query use case must yield a JSON 500, not a
+    # dropped connection — and must not leak the traceback or message into the body.
+    instance, host, port = _running_server(telemetry=ExplodingTelemetryReader())
+    try:
+        with pytest.raises(urllib.error.HTTPError) as exc_info:
+            _get(host, port, "/metrics")
+        assert exc_info.value.code == 500
+        body = exc_info.value.read().decode("utf-8")
+        assert json.loads(body) == {"error": "internal server error"}
+        assert "Traceback" not in body
+        assert "exploded" not in body
+
+        # The server keeps serving after the failure.
+        status, payload = _get(host, port, "/healthz")
+        assert status == 200
+        assert payload == {"status": "ok"}
+    finally:
+        instance.stop()
+
+
+def test_unexpected_post_error_returns_json_500():
+    instance, host, port = _running_server(actions_enabled=True, simulate=ExplodingSimulate())
+    try:
+        with pytest.raises(urllib.error.HTTPError) as exc_info:
+            _post(host, port, "/reconcile/simulate", {"text": "texaco request"})
+    finally:
+        instance.stop()
+
+    assert exc_info.value.code == 500
+    assert json.loads(exc_info.value.read().decode("utf-8")) == {"error": "internal server error"}
+
+
+def test_handler_sets_a_socket_timeout():
+    # A client that declares a Content-Length and stalls must not park the handler
+    # thread forever: the handler class carries a socket timeout.
+    from vaivox.infrastructure.api.introspection import _IntrospectionRequestHandler
+
+    assert _IntrospectionRequestHandler.timeout == 10
 
 
 def test_simulate_without_text_is_bad_request_when_enabled():

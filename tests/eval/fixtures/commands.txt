@@ -18,6 +18,13 @@ TACAN Air to Air
 TACAN Air refuel
 TACAN Oscar Alfa Lima
 
+# Digit-transposition distractors: the snapper's digit-sequence guard must ABSTAIN when
+# the utterance carries the same digits in a different order (token_sort_ratio scores the
+# transposition at 100). Snapping to either of these from the golden digit_guard rows
+# would be a wrong_match.
+Select waypoint 4 3
+Squawk 3 2 1 0
+
 # Mission F10 overlay surface examples (ephemeral; not permanent shipped vocabulary).
 # Static departure-route surfaces from a community AI ATC mission; phraseology reference
 # in docs/AI_ATC_EXAMPLE_CALLS.md. Fixture evidence only, not shipped vocabulary (ADR-0005).

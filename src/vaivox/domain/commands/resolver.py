@@ -19,10 +19,15 @@ from vaivox.domain.commands.model import (
     CommandResolutionDecision,
     CommandSurface,
     DispatchTargetKind,
+    RadioAgency,
     VaicomF10Action,
     VoiceAttackCommand,
 )
-from vaivox.domain.commands.radio_intents import parse_radio_intent, semantic_candidates
+from vaivox.domain.commands.radio_intents import (
+    agency_from_text,
+    parse_radio_intent,
+    semantic_candidates,
+)
 from vaivox.domain.reconciliation.snapper import DEFAULT_HIGH, DEFAULT_LOW, DEFAULT_MARGIN
 
 # ``\w`` keeps the underscore, but STT never produces one, so a mission menu label
@@ -68,8 +73,10 @@ class CommandSurfaceResolver:
     Exact matches are resolved before fuzzy matches, with active mission F10 actions
     taking priority over static VoiceAttack commands; when every F10 candidate is
     unavailable, an available VoiceAttack command sharing the phrase wins instead of a
-    terminal rejection — in the exact, embedded, and fuzzy phases alike (rejection stays
-    terminal only when no available alternative exists). Multi-token F10 labels may also
+    terminal rejection — in the exact, embedded, semantic, and fuzzy phases alike
+    (rejection stays terminal only when no available alternative exists). The static
+    phase order is exact → anchored callsign → embedded label → semantic intent →
+    fuzzy: verbatim evidence always outranks inference. Multi-token F10 labels may also
     resolve through the anchored ``set call sign <label>`` grammar or when embedded
     contiguously in a longer radio call; the most specific unique label wins. Fuzzy matches
     use the same conservative high/low/margin thresholds as phrase snap, and abstain when
@@ -130,19 +137,56 @@ class CommandSurfaceResolver:
             surface.available and isinstance(surface.dispatch_target, VaicomF10Action)
             for surface in self._surfaces
         ):
-            static = self._resolve_static(query)
+            # Only the exact-class phases (whole-query exact or the anchored callsign
+            # grammar) may preempt a complete structural pattern match. The inference
+            # phases (embedded, semantic, fuzzy) stamp synthetic 100.0 scores and must
+            # never hijack a structurally exact VoiceAttack instantiation (ADR-0012).
+            exact = self._resolve_exact_class(query)
             if (
-                static.decision is CommandResolutionDecision.RESOLVED
-                and static.surface is not None
-                and static.surface.available
-                and isinstance(static.surface.dispatch_target, VaicomF10Action)
-                and static.score >= 100.0
+                exact is not None
+                and exact.decision is CommandResolutionDecision.RESOLVED
+                and exact.surface is not None
+                and exact.surface.available
+                and isinstance(exact.surface.dispatch_target, VaicomF10Action)
             ):
-                return static
+                return exact
         return _structural_resolution(structural)
 
     def _resolve_static(self, query: str) -> CommandResolution:
-        """Run the static phases: combined-callsign, exact, anchored, embedded, fuzzy."""
+        """Run the static phases: exact-class, embedded, semantic, fuzzy — in that order.
+
+        Verbatim evidence always outranks inference: a live label spoken contiguously
+        (embedded phase) wins before any semantic intent parse, and the fuzzy phase runs
+        last. A semantic ``REJECTED`` (every compatible surface unavailable) is held as
+        pending while the fuzzy phase looks for an available alternative — the rejection
+        stays terminal only when no alternative exists (ADR-0012 fail-closed).
+        """
+        exact_class = self._resolve_exact_class(query)
+        if exact_class is not None:
+            return exact_class
+
+        embedded = self._embedded_label_matches(query)
+        if embedded:
+            return self._resolve_embedded(embedded, query)
+
+        semantic = self._semantic_match(query)
+        if semantic is not None and semantic.decision is not CommandResolutionDecision.REJECTED:
+            return semantic
+
+        fuzzy = self._resolve_fuzzy(query)
+        if semantic is not None and fuzzy.decision is not CommandResolutionDecision.RESOLVED:
+            # Every semantic candidate was unavailable and no later phase found an
+            # available alternative: keep the terminal fail-closed rejection.
+            return semantic
+        return fuzzy
+
+    def _resolve_exact_class(self, query: str) -> CommandResolution | None:
+        """Run the exact-class phases: combined-callsign guard, exact, anchored callsign.
+
+        These resolutions rest on the whole utterance matching verbatim (never a
+        synthetic confidence), so they are the only ones allowed to preempt a
+        structural dynamic-pattern match in :meth:`resolve`.
+        """
         combined = self._combined_callsign_rejection(query)
         if combined is not None:
             return combined
@@ -154,15 +198,10 @@ class CommandSurfaceResolver:
         callsign = self._anchored_callsign_matches(query)
         if callsign:
             return self._resolve_exact(callsign)
+        return None
 
-        semantic = self._semantic_match(query)
-        if semantic is not None:
-            return semantic
-
-        embedded = self._embedded_label_matches(query)
-        if embedded:
-            return self._resolve_embedded(embedded, query)
-
+    def _resolve_fuzzy(self, query: str) -> CommandResolution:
+        """Run the conservative fuzzy phase (three-band thresholds + runner-up margin)."""
         scored = self._score_surfaces(query)
         if not scored:
             return CommandResolution(CommandResolutionDecision.RAW)
@@ -205,42 +244,67 @@ class CommandSurfaceResolver:
         )
 
     def _semantic_match(self, query: str) -> CommandResolution | None:
-        """Resolve a deterministic ATC intent against compatible live F10 surfaces."""
+        """Resolve a deterministic ATC intent against compatible live F10 surfaces.
+
+        Returns ``None`` when no intent parses or no surface relates to it. A
+        ``REJECTED`` result means every compatible surface is unavailable — the caller
+        holds it as pending so the fuzzy phase can still find an available alternative
+        (an unavailable F10 surface must never shadow a live static command, ADR-0012).
+        """
         if not self._intent_matching:
             return None
         intent = parse_radio_intent(query)
         if intent is None:
             return None
         candidates = semantic_candidates(intent, self._surfaces)
-        if not candidates:
-            same_intent = [
-                surface
-                for surface in self._surfaces
-                if isinstance(surface.dispatch_target, VaicomF10Action)
-                and surface.semantics is not None
-                and surface.semantics.intent is intent.intent
-            ]
-            if same_intent:
+        if candidates:
+            best = _SurfaceScore(candidates[0], intent.matched_pattern, 100.0)
+            if len({surface.id for surface in candidates}) > 1:
                 return CommandResolution(
                     CommandResolutionDecision.ABSTAINED,
-                    surface=same_intent[0],
-                    matched_alias=intent.matched_pattern,
-                    score=100.0,
-                    reason_code="radio_intent_context_mismatch",
-                    reason=("the parsed radio agency does not match a compatible live F10 action"),
+                    surface=best.surface,
+                    matched_alias=best.matched_alias,
+                    score=best.score,
+                    reason_code="ambiguous_radio_intent",
+                    reason="multiple live F10 actions match the parsed radio intent",
                 )
-            return None
-        best = _SurfaceScore(candidates[0], intent.matched_pattern, 100.0)
-        if len({surface.id for surface in candidates}) > 1:
+            return _resolved_or_rejected(best)
+        unavailable = [
+            surface
+            for surface in self._surfaces
+            if isinstance(surface.dispatch_target, VaicomF10Action)
+            and not surface.available
+            and surface.semantics is not None
+            and surface.semantics.intent is intent.intent
+            and (
+                intent.agency is None
+                or surface.semantics.agency is None
+                or surface.semantics.agency is intent.agency
+            )
+        ]
+        if unavailable:
+            # Pending rejection: terminal only if no later phase resolves an
+            # available alternative (see _resolve_static).
+            return _resolved_or_rejected(
+                _SurfaceScore(unavailable[0], intent.matched_pattern, 100.0)
+            )
+        same_intent = [
+            surface
+            for surface in self._surfaces
+            if isinstance(surface.dispatch_target, VaicomF10Action)
+            and surface.semantics is not None
+            and surface.semantics.intent is intent.intent
+        ]
+        if same_intent:
             return CommandResolution(
                 CommandResolutionDecision.ABSTAINED,
-                surface=best.surface,
-                matched_alias=best.matched_alias,
-                score=best.score,
-                reason_code="ambiguous_radio_intent",
-                reason="multiple live F10 actions match the parsed radio intent",
+                surface=same_intent[0],
+                matched_alias=intent.matched_pattern,
+                score=100.0,
+                reason_code="radio_intent_context_mismatch",
+                reason=("the parsed radio agency does not match a compatible live F10 action"),
             )
-        return _resolved_or_rejected(best)
+        return None
 
     def _exact_matches(self, query: str) -> list[_SurfaceScore]:
         matches: list[_SurfaceScore] = []
@@ -283,10 +347,16 @@ class CommandSurfaceResolver:
         return CommandResolution(CommandResolutionDecision.RAW)
 
     def _combined_callsign_rejection(self, query: str) -> CommandResolution | None:
-        """Reject ``set callsign <name> <digits>`` before any legacy fallback."""
+        """Reject ``set callsign <name> <digits>`` before any legacy fallback.
+
+        Spoken digit words are normalized first so "set callsign chaos two" compares
+        against a live combined label like "Chaos 2" (and is then resolved by the
+        anchored grammar rather than terminally rejected).
+        """
         remainder = _callsign_remainder(query)
         if remainder is None or len(remainder) < 2:
             return None
+        remainder = _digit_normalized(remainder)
         whole = " ".join(remainder)
         if any(
             isinstance(candidate.dispatch_target, VaicomF10Action)
@@ -328,7 +398,7 @@ class CommandSurfaceResolver:
         remainder = _callsign_remainder(query)
         if remainder is None:
             return []
-        requested = _callsign_requested_label(remainder)
+        requested = _callsign_requested_label(_digit_normalized(remainder))
         if requested is None:
             return []
         requested_label, requires_digit_surface = requested
@@ -341,11 +411,20 @@ class CommandSurfaceResolver:
         ]
 
     def _embedded_label_matches(self, query: str) -> list[_SurfaceScore]:
-        """Find multi-token F10 labels embedded contiguously in ``query``."""
+        """Find multi-token F10 labels embedded contiguously in ``query``.
+
+        When intent matching is enabled and the utterance names a radio agency, a
+        surface whose semantics carry a *different* agency is excluded — a verbatim
+        alias must not cross-dispatch against an explicitly addressed controller
+        (the semantic phase then reports the context mismatch).
+        """
         query_tokens = tuple(query.split())
+        query_agency = agency_from_text(query) if self._intent_matching else None
         matches: list[_SurfaceScore] = []
         for surface in self._surfaces:
             if not isinstance(surface.dispatch_target, VaicomF10Action):
+                continue
+            if not _agency_compatible(query_agency, surface):
                 continue
             for phrase in surface.embedded_phrases():
                 phrase_tokens = tuple(_normalize(phrase).split())
@@ -356,12 +435,17 @@ class CommandSurfaceResolver:
         return matches
 
     def _resolve_embedded(self, matches: Sequence[_SurfaceScore], query: str) -> CommandResolution:
-        """Resolve the unique most-specific embedded label, or fail closed."""
-        specificity = max(_embedded_specificity(match) for match in matches)
-        most_specific = [match for match in matches if _embedded_specificity(match) == specificity]
-        available = [match for match in most_specific if match.surface.available]
-        if available:
-            most_specific = available
+        """Resolve the unique most-specific embedded label, or fail closed.
+
+        Availability is filtered *before* the specificity cut: a longer but stale
+        unavailable label must not shadow a shorter live one. When nothing available
+        remains, the unavailable pool keeps the fail-closed rejection (with the static
+        homonym fall-through below).
+        """
+        available_matches = [match for match in matches if match.surface.available]
+        pool = available_matches or list(matches)
+        specificity = max(_embedded_specificity(match) for match in pool)
+        most_specific = [match for match in pool if _embedded_specificity(match) == specificity]
         if len({match.surface.id for match in most_specific}) > 1:
             context_scores = {
                 match.surface.id: _path_context_score(query, match.surface)
@@ -519,13 +603,41 @@ def _embedded_specificity(match: _SurfaceScore) -> tuple[int, int]:
     return len(phrase.split()), len(phrase)
 
 
+_CONTEXT_STOP_WORDS = frozenset(
+    {"a", "an", "and", "at", "for", "in", "of", "on", "or", "the", "to", "with"}
+)
+
+
 def _path_context_score(query: str, surface: CommandSurface) -> int:
+    """Count the meaningful menu-path tokens the utterance also mentions.
+
+    Tie-break for equally specific embedded labels: when the same label lives under
+    two different menus, the surface whose menu path shares the most *meaningful*
+    tokens with the spoken call wins. Stop words and very short tokens (two characters
+    or fewer) never count — they carry no disambiguating signal — and an equal count
+    keeps the ambiguity, so the caller abstains rather than picking by index order.
+    """
     target = surface.dispatch_target
     if not isinstance(target, VaicomF10Action):
         return 0
-    query_tokens = set(query.split())
-    path_tokens = set(_normalize(" ".join(target.menu_path)).split())
+    query_tokens = _meaningful_tokens(query)
+    path_tokens = _meaningful_tokens(_normalize(" ".join(target.menu_path or ())))
     return len(query_tokens & path_tokens)
+
+
+def _meaningful_tokens(text: str) -> set[str]:
+    return {token for token in text.split() if len(token) > 2 and token not in _CONTEXT_STOP_WORDS}
+
+
+def _agency_compatible(query_agency: RadioAgency | None, surface: CommandSurface) -> bool:
+    if query_agency is None or surface.semantics is None or surface.semantics.agency is None:
+        return True
+    return surface.semantics.agency is query_agency
+
+
+def _digit_normalized(tokens: tuple[str, ...]) -> tuple[str, ...]:
+    """Map spoken digit words ("two") to their digit form ("2"), other tokens as-is."""
+    return tuple(_DIGIT_WORDS.get(token, token) for token in tokens)
 
 
 def _resolved_or_rejected(match: _SurfaceScore) -> CommandResolution:

@@ -456,3 +456,127 @@ def test_ambiguous_surfaces_abstain_without_typed_dispatch() -> None:
 
     assert resolution.decision is CommandResolutionDecision.ABSTAINED
     assert resolution.score == 100.0
+
+
+def test_embedded_f10_label_does_not_preempt_a_structural_pattern_match() -> None:
+    # BUG regression (ADR-0012 priority): "radar focus target 12" is a complete
+    # structural instantiation of the profile pattern while "RADAR FOCUS" is only an
+    # embedded live label inside the utterance (synthetic 100). Only a WHOLE-QUERY
+    # exact live F10 resolution may preempt a structural match — the embedded phase
+    # must never fire the doAction instead of the VoiceAttack command.
+    resolver = CommandSurfaceResolver(
+        [_voiceattack("Radar Focus Target [1..20]"), _f10("RADAR FOCUS")]
+    )
+
+    resolution = resolver.resolve("Radar focus target 12")
+
+    assert resolution.decision is CommandResolutionDecision.RESOLVED
+    assert resolution.surface is not None
+    assert isinstance(resolution.surface.dispatch_target, VoiceAttackCommand)
+    assert resolution.surface.dispatch_target.command_name == "Radar Focus Target 12"
+
+
+def test_fuzzy_token_subset_f10_does_not_preempt_a_structural_pattern_match() -> None:
+    # token_set_ratio scores a live label whose tokens are a subset of the utterance at
+    # a flat 100 ("FOCUS RADAR" vs "radar focus target 12"): a fuzzy-inferred hit, even
+    # at 100, must never hijack a complete structural pattern match.
+    resolver = CommandSurfaceResolver(
+        [_voiceattack("Radar Focus Target [1..20]"), _f10("FOCUS RADAR")]
+    )
+
+    resolution = resolver.resolve("Radar focus target 12")
+
+    assert resolution.decision is CommandResolutionDecision.RESOLVED
+    assert resolution.surface is not None
+    assert isinstance(resolution.surface.dispatch_target, VoiceAttackCommand)
+    assert resolution.surface.dispatch_target.command_name == "Radar Focus Target 12"
+
+
+def test_whole_query_exact_live_f10_still_beats_a_structural_pattern_match() -> None:
+    # The one legitimate preemption: the utterance IS a live available menu label.
+    resolver = CommandSurfaceResolver(
+        [_voiceattack("Radar Focus Target [1..20]"), _f10("RADAR FOCUS TARGET 5")]
+    )
+
+    resolution = resolver.resolve("Radar focus target 5")
+
+    assert resolution.decision is CommandResolutionDecision.RESOLVED
+    assert resolution.surface is not None
+    assert isinstance(resolution.surface.dispatch_target, VaicomF10Action)
+    assert resolution.surface.dispatch_target.label == "RADAR FOCUS TARGET 5"
+
+
+def test_longer_unavailable_embedded_label_does_not_shadow_a_shorter_available_one() -> None:
+    # Availability is filtered before the specificity cut: the stale three-token label
+    # must not out-specificity the live two-token one.
+    resolver = CommandSurfaceResolver(
+        [_f10("FARP ALPHA NORTH", available=False), _f10("FARP ALPHA")]
+    )
+
+    resolution = resolver.resolve("Ground, farp alpha north please")
+
+    assert resolution.decision is CommandResolutionDecision.RESOLVED
+    assert resolution.surface is not None
+    assert resolution.surface.label == "FARP ALPHA"
+
+
+def test_unavailable_embedded_label_alone_still_fails_closed() -> None:
+    resolver = CommandSurfaceResolver([_f10("FARP ALPHA NORTH", available=False)])
+
+    resolution = resolver.resolve("Ground, farp alpha north please")
+
+    assert resolution.decision is CommandResolutionDecision.REJECTED
+    assert resolution.reason_code == "mission_action_inactive"
+
+
+def test_anchored_callsign_with_digit_word_matches_the_live_combined_label() -> None:
+    # Upstream reconcile usually converts "two" -> "2", but the anchored grammar must
+    # not depend on it: "Set call sign Chaos two" names the live "Chaos 2" label.
+    resolver = CommandSurfaceResolver([_f10("Chaos"), _f10("Chaos 2")])
+
+    resolution = resolver.resolve("Set call sign Chaos two")
+
+    assert resolution.decision is CommandResolutionDecision.RESOLVED
+    assert resolution.surface is not None
+    assert resolution.surface.label == "Chaos 2"
+
+
+def test_combined_callsign_with_digit_word_is_still_rejected_without_a_live_label() -> None:
+    resolver = CommandSurfaceResolver([_f10("Chaos")])
+
+    resolution = resolver.resolve("Set call sign Chaos two")
+
+    assert resolution.decision is CommandResolutionDecision.REJECTED
+    assert resolution.reason_code == "combined_callsign_unsupported"
+
+
+def test_duplicate_embedded_labels_pick_the_menu_with_meaningful_context() -> None:
+    resolver = CommandSurfaceResolver(
+        [
+            _f10("FARP ALPHA", "Action FARP ALPHA A", menu_path=("Logistics", "Blue")),
+            _f10("FARP ALPHA", "Action FARP ALPHA B", menu_path=("Logistics", "Red")),
+        ]
+    )
+
+    resolution = resolver.resolve("Request blue farp alpha resupply")
+
+    assert resolution.decision is CommandResolutionDecision.RESOLVED
+    assert resolution.surface is not None
+    assert isinstance(resolution.surface.dispatch_target, VaicomF10Action)
+    assert resolution.surface.dispatch_target.menu_path == ("Logistics", "Blue")
+
+
+def test_duplicate_embedded_labels_with_stop_word_context_only_abstain() -> None:
+    # "to" appears in one menu path and the utterance, but a stop word carries no
+    # disambiguating signal: the tie must abstain, never pick by index order.
+    resolver = CommandSurfaceResolver(
+        [
+            _f10("FARP ALPHA", "Action FARP ALPHA A", menu_path=("To",)),
+            _f10("FARP ALPHA", "Action FARP ALPHA B", menu_path=("Red",)),
+        ]
+    )
+
+    resolution = resolver.resolve("Proceed to farp alpha")
+
+    assert resolution.decision is CommandResolutionDecision.ABSTAINED
+    assert resolution.score == 100.0

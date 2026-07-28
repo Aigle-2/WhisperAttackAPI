@@ -25,6 +25,11 @@ the settled map (fail closed — the old handles are stale) and warns once per r
 ("mission menu too large"), while still stamping liveness so the heartbeat TTL does not
 fire on top. An older hook simply never sends the marker.
 
+A v11 hook that cannot find VAICOM's ``vaicom.init.start`` seam within its bounded retry
+window sends a ``kind: "scanner_unavailable"`` marker instead of dying silently; the
+listener reports it once per hook session ("DCS hook scanner inactive") without touching
+dispatch state or liveness.
+
 The TTL itself is only as alive as the receive loop, so the loop fails closed too: any
 unexpected error — a socket failure *or* an exception escaping datagram handling or the
 staleness evaluation — kills the loop **and** invalidates the settled map immediately
@@ -83,8 +88,21 @@ _MENU_OVERFLOW_MESSAGE = "DCS mission menu too large"
 #: ``kind`` tag stamped on the hook's overflow marker datagram (never a snapshot).
 _OVERFLOW_KIND = "overflow"
 
+#: ``kind`` tag stamped when the v11 hook gave up waiting for VAICOM's scanner seam.
+_SCANNER_UNAVAILABLE_KIND = "scanner_unavailable"
+
+#: Status message reported when the hook says its menu scanner could not be installed.
+_SCANNER_UNAVAILABLE_MESSAGE = (
+    "DCS hook scanner inactive — VAICOM not detected; "
+    "F10 menu snapshots will not arrive this DCS run"
+)
+
 #: Error prefixes cleared automatically once a live snapshot commits again.
-_TRANSIENT_ERROR_PREFIXES = (_LINK_LOST_MESSAGE, _MENU_OVERFLOW_MESSAGE)
+_TRANSIENT_ERROR_PREFIXES = (
+    _LINK_LOST_MESSAGE,
+    _MENU_OVERFLOW_MESSAGE,
+    _SCANNER_UNAVAILABLE_MESSAGE,
+)
 
 _RECV_BUFFER_BYTES = 64 * 1024
 _MENU_FILE = "f10_menu.json"
@@ -184,6 +202,7 @@ class MissionMenuListener:
         self._listener_bound = False
         self._error: str | None = None
         self._overflow_warned: tuple[str, int] | None = None
+        self._scanner_unavailable_warned: str | None = None
         self._pending: _MenuSnapshot | None = None
         self._lock = threading.Lock()
         # The diagnostic mirror is written from the receive thread (immediate commits)
@@ -333,6 +352,10 @@ class MissionMenuListener:
         record = _decode_record(data)
         if record is None:
             return
+        scanner_session = _parse_scanner_unavailable(record)
+        if scanner_session is not None:
+            self._handle_scanner_unavailable(scanner_session)
+            return
         marker = _parse_overflow_marker(record)
         if marker is not None:
             self._handle_overflow(marker)
@@ -384,9 +407,13 @@ class MissionMenuListener:
                 self._pending = None
                 self._entries = snapshot.entries
                 self._menu = snapshot.menu
+                self._ambiguous_labels = snapshot.ambiguous_labels
                 self._revision = snapshot.revision
                 self._current_aircraft = snapshot.current_aircraft
                 self._last_update_unix = time.time()
+                # A committed snapshot supersedes any earlier overflow condition; keeping
+                # the warned key would let a replayed stale marker match it later.
+                self._overflow_warned = None
                 self._clear_transient_error_locked()
                 received_at = self._last_update_unix
             else:
@@ -406,9 +433,13 @@ class MissionMenuListener:
 
         The marker proves the hook is alive (liveness is stamped so the heartbeat TTL does
         not also fire) but reports a menu mutation whose content could not be delivered.
-        A marker older than the committed revision earns no liveness credit: like a stale
-        snapshot, it may come from a colliding restarted DCS session whose map is not the
-        settled one, so it must not keep the TTL from expiring.
+        A marker older than the committed **or pending** revision earns no liveness credit
+        and never regresses state: like a stale snapshot, it may come from a colliding
+        restarted DCS session (or arrive reordered behind a newer pending snapshot), so it
+        must neither keep the TTL from expiring nor discard the newer snapshot already
+        debouncing toward commit. The staleness check runs **before** the warned-key
+        dedup, so a replayed marker matching a previously warned revision cannot sneak
+        liveness past the floor.
         Per the ADR-0012 contract, every incoming mutation invalidates the old map
         immediately — keeping stale handles dispatchable after a known menu change would
         let speech fire the wrong action. The hook re-sends the marker with each 5s
@@ -419,16 +450,28 @@ class MissionMenuListener:
             marker: The parsed overflow marker datagram.
         """
         with self._lock:
+            committed_revision = self._revision if marker.session_id == self._session_id else None
+            pending_revision = (
+                self._pending.revision
+                if self._pending is not None and self._pending.session_id == marker.session_id
+                else None
+            )
+            floor = max(
+                (
+                    revision
+                    for revision in (committed_revision, pending_revision)
+                    if revision is not None
+                ),
+                default=None,
+            )
+            if floor is not None and marker.revision < floor:
+                # Stale or reordered marker: older than the settled map or the newer
+                # pending snapshot. No liveness credit, no state regression.
+                return
             key = (marker.session_id, marker.revision)
             if key == self._overflow_warned:
                 self._last_datagram_monotonic = time.monotonic()
                 return  # the 5s heartbeat re-send of the same oversized revision
-            if (
-                marker.session_id == self._session_id
-                and self._revision is not None
-                and marker.revision < self._revision
-            ):
-                return  # stale marker older than the committed snapshot: no liveness credit
             self._last_datagram_monotonic = time.monotonic()
             self._overflow_warned = key
             self._menu = {}
@@ -449,6 +492,28 @@ class MissionMenuListener:
         _LOGGER.warning("%s", message)
         self._emit_error(message)
         self._emit_notify(0)
+
+    def _handle_scanner_unavailable(self, session_id: str) -> None:
+        """Warn once when the v11 hook reports its menu scanner never installed.
+
+        The hook loads and publishes, but without VAICOM's ``vaicom.init.start`` seam it
+        never registers the GUI scan callback — no snapshot or heartbeat will ever arrive
+        for this DCS run. The marker exists so that dead link is loud instead of silent.
+        It is diagnostic only: it never stamps liveness (there is no map to keep alive)
+        and never mutates dispatch state, so fail-closed semantics are untouched.
+
+        Args:
+            session_id: The hook session that reported the inactive scanner.
+        """
+        with self._lock:
+            if session_id == self._scanner_unavailable_warned:
+                return
+            self._scanner_unavailable_warned = session_id
+            message = _SCANNER_UNAVAILABLE_MESSAGE
+            if self._error is None or self._error.startswith(_TRANSIENT_ERROR_PREFIXES):
+                self._error = message
+        _LOGGER.warning("%s", message)
+        self._emit_error(message)
 
     def _schedule_commit(self, session_id: str, revision: int) -> None:
         """Commit only after the hook's per-item datagrams have gone quiet."""
@@ -487,6 +552,9 @@ class MissionMenuListener:
             self._revision = snapshot.revision
             self._current_aircraft = snapshot.current_aircraft
             self._last_update_unix = time.time()
+            # A committed snapshot supersedes any earlier overflow condition; keeping
+            # the warned key would let a replayed stale marker match it later.
+            self._overflow_warned = None
             self._clear_transient_error_locked()
             received_at = self._last_update_unix
         self._persist(snapshot, received_at)
@@ -617,6 +685,16 @@ def _decode_record(data: bytes) -> dict[str, object] | None:
     if record.get("protocol") != MENU_PROTOCOL_VERSION:
         return None
     return record
+
+
+def _parse_scanner_unavailable(record: dict[str, object]) -> str | None:
+    """Parse the v11 hook's scanner-unavailable marker; returns its session id."""
+    if record.get("kind") != _SCANNER_UNAVAILABLE_KIND:
+        return None
+    session_id = record.get("session")
+    if not isinstance(session_id, str) or not session_id:
+        return None
+    return session_id
 
 
 def _parse_overflow_marker(record: dict[str, object]) -> _OverflowMarker | None:

@@ -28,7 +28,7 @@ def _panel(tmp_path: Path, content: str = _STOCK) -> Path:
 
 def test_render_hook_includes_port_type_and_markers() -> None:
     lua = render_hook(33493)
-    assert "VAIVOX_F10_HOOK v10" in lua
+    assert "VAIVOX_F10_HOOK v11" in lua
     assert "BEGIN" in lua and "END" in lua
     assert "33493" in lua
     assert "vaivox.f10menu" in lua
@@ -99,6 +99,27 @@ def test_render_hook_sends_an_overflow_marker_instead_of_an_oversized_snapshot()
     # The heartbeat path re-enters publish(), so an oversized settled menu keeps
     # re-sending the marker while the DCS log report is deduplicated per revision.
     assert "if revision ~= last_overflow_report then" in lua
+
+
+def test_render_hook_retries_the_scanner_install_and_fails_loud_without_vaicom() -> None:
+    """BUG-6: a missing ``vaicom.init.start`` at load must not kill the link silently.
+
+    The v11 hook re-checks for VAICOM's seam on the GUI frame callback for a bounded
+    window (clock-based with a frame-budget fallback) and, if it never appears, sends a
+    distinct ``scanner_unavailable`` marker so the VAIVOX listener warns loudly.
+    """
+    lua = render_hook(33493)
+
+    assert "local scanner_wait_seconds = 60" in lua
+    assert "local function try_install_scanner()" in lua
+    assert "if not try_install_scanner() then" in lua
+    assert "Gui.AddUpdateCallback(scanner_watch)" in lua
+    assert "Gui.RemoveUpdateCallback(scanner_watch)" in lua
+    assert "local scanner_frames_left = scanner_wait_seconds * 60" in lua
+    assert 'kind = "scanner_unavailable"' in lua
+    assert "send_scanner_unavailable()" in lua
+    # The retry path is pcall-guarded so a fault degrades instead of erroring the GUI.
+    assert "scanner_watch = function()" in lua
 
 
 def test_render_hook_does_not_replace_callbacks_dcs_may_have_cached() -> None:

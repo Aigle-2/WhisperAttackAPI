@@ -72,6 +72,10 @@ but never anything that does I/O (sockets, files, mic, network, UI).
   - **B — Phrase snap** (ADR-0011) ✅: conservative three-band `PhraseSnapper`
     (snap / abstain+near-miss / raw, runner-up margin), wired into `StopAndReconcile`
     (VoiceAttack path only) + recorded in telemetry; a no-op until a phrase index exists.
+    A **digit-sequence guard** *(2026-07-28)* forces the abstain band whenever the query
+    and the best candidate both carry digit tokens but in a different order/value
+    (`token_sort_ratio` would otherwise score a transposed `waypoint 3 4`/`4 3` pair at
+    100 — a guaranteed wrong match); exact whole-query matches are exempt.
     The eval recovers every near-miss with `wrong_match == 0` held. The keyterm +
     phrase-index **generator** (`tools/generate_vaicom_keyterms.py`, ADR-0005)
     auto-discovers a VAICOM install and emits both files to `%LOCALAPPDATA%\VAIVOX`
@@ -100,10 +104,18 @@ but never anything that does I/O (sockets, files, mic, network, UI).
     utterance in flight (`application/utterance_activity.py`, marked by
     `StopAndReconcile`/`SimulateUtterance` around the stop → transcribe → reconcile →
     route window), so a swap can never land between the resolve and snap of one utterance.
+    The apply is **eager at gate-open** *(amended 2026-07-28)*: the routing path only
+    reads matching state while the gate is closed, so `UtteranceActivity.on_all_clear`
+    is wired to `ReloadableMatching.checkpoint()` — a swap staged mid-utterance goes live
+    the instant the last in-flight utterance finishes, not at some later idle-time read.
+    The pending-announce flag is sticky-true, so a silent settings rebuild superseding a
+    pending reload never swallows the "Vocabulary refreshed" notice.
     `reload`/`rebuild_current` share a state lock, so a settings-save rebuild racing a
     vocabulary reload can never resurrect the pre-reload vocabulary; concurrency tests
-    (`tests/unit/test_reload_concurrency.py`) pin the gate, the pair atomicity, and that
-    race. The eval stays on a frozen `PhraseSnapper` (no leak). A vocabulary swap is no longer needed: the pipeline
+    (`tests/unit/test_reload_concurrency.py`) pin the gate, the pair atomicity, that
+    race, and the all-clear checkpoint. `RefreshMissionVocabulary` commits its change
+    signature only **after** a successful apply, so a failed apply retries on the next
+    poll instead of suppressing the self-heal. The eval stays on a frozen `PhraseSnapper` (no leak). A vocabulary swap is no longer needed: the pipeline
     reads word-mappings/fuzzy **live** from `VocabularyRepository`
     (`RepositoryReconciliationVocabulary`, projected at read time), so repository writes are
     visible on the next utterance. *Deferred:* the LRU pass and the file-watch.
@@ -132,12 +144,19 @@ but never anything that does I/O (sockets, files, mic, network, UI).
     generator splits CommandStrings on top-level `;` only (keeping `[Alpha;Bravo]` alternation
     groups intact) and keeps balanced `[...]` parameter slots, so the Core list shows clean
     commands like `Radar Focus Target [1..20]`.
-  - **Command surfaces + typed dispatch** (ADR-0012) ✅ *(amended 2026-06-20)*:
+  - **Command surfaces + typed dispatch** (ADR-0012) ✅ *(amended 2026-07-28)*:
     `domain/commands/` resolves reconciled text to a `CommandSurface` with a typed target
-    before legacy snap fallback. Whole-query exact matching is followed by a conservative
+    before legacy snap fallback. The static phase order is **exact → anchored callsign →
+    embedded label → semantic radio-intent → fuzzy**: a verbatim live label always beats
+    intent inference (`radio_intents.py`), and the semantic phase only considers
+    **available** surfaces — when every compatible surface is unavailable it defers to
+    the fuzzy phase, whose availability fall-through picks a same-name static command;
+    its rejection is terminal only when nothing else resolves. Whole-query exact
+    matching is followed by a conservative
     embedded-label phase for realistic full radio calls: only contiguous live F10 labels
     with at least two normalized tokens qualify, the unique most-specific label wins, and
-    equal specificity abstains. Single-token callsigns/numbers therefore require an exact
+    equal specificity abstains (a path-context tie-break counts only meaningful
+    query∩menu-path tokens, stop words excluded). Single-token callsigns/numbers therefore require an exact
     whole utterance, except for the exact anchored grammar `Set call sign|callsign <label>`,
     which may select a unique nonnumeric live F10 label (`Set call sign Chaos` → `Chaos`).
     This does not admit trailing composite digits, so `DREAM 7` wins inside a clearance call
@@ -179,7 +198,15 @@ but never anything that does I/O (sockets, files, mic, network, UI).
     mutation invalidates the old map immediately, and `UdpVaicomF10ActionSink` resolves the
     label from the settled map again at send time, narrowing the resolve-to-dispatch race
     to the microsecond window between that read and `sendto` (inherent to fire-and-forget
-    UDP; not fully closed).
+    UDP; not fully closed). `VaicomF10Action.menu_path` distinguishes **`None` = no path
+    information (unconstrained legacy match) from `()` = genuine F10-root path (exact
+    match)** *(2026-07-28)*, so a root item whose label also exists in a submenu stays
+    dispatchable instead of refusing as ambiguous. A listener invalidation (TTL expiry,
+    overflow, loop death) also **triggers an immediate mission-vocabulary refresh** on a
+    background thread, so stale-available F10 surfaces stop shadowing same-name static
+    commands right away instead of until the next scheduled poll; and a hook whose
+    `vaicom.init.start` never appears sends a `scanner_unavailable` marker (v11) that the
+    listener reports loudly instead of a silent dead link.
     F10 dispatch is fire-and-forget (no `match`); telemetry records `resolution` + typed
     `dispatch`. Dynamic VoiceAttack profile patterns like
     `[Set;Select] TACAN [channel] [0..9] [0..9]` resolve through the resolver's
@@ -197,8 +224,10 @@ but never anything that does I/O (sockets, files, mic, network, UI).
     rank tie between structurally complete matches that would dispatch *different*
     concrete commands abstains instead of picking the first by index order. The single
     kind-priority rule lives in `CommandSurfaceResolver.resolve`: a structural match
-    outranks every static resolution except an exact live available mission-F10 action
-    (score 100), which always dispatches the mission `doAction`. It carries its own eval
+    outranks every static resolution except a **whole-query exact** (or anchored-callsign
+    exact) live available mission-F10 action, which always dispatches the mission
+    `doAction` — the embedded/semantic/fuzzy phases stamp synthetic 100s and are
+    explicitly excluded from that preemption (`_resolve_exact_class`). It carries its own eval
     gate (`tests/eval/test_voiceattack_dynamic_eval.py`, `wrong_match == 0`). When no
     surface resolves, the legacy snapper picks a static `VoiceAttackCommand`. The earlier "F10 via a VoiceAttack `Action …` alias" amendment was
     a dead end and is removed. Transport confirmed live (`actionsequence:[0]` fired

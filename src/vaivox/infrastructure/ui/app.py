@@ -20,7 +20,7 @@ from typing import TYPE_CHECKING, Any, cast
 
 from vaivox import composition
 from vaivox.application.ports import StatusLevel
-from vaivox.domain.reconciliation.snapper import DEFAULT_HIGH
+from vaivox.domain.reconciliation.snapper import DEFAULT_HIGH, DEFAULT_LOW
 from vaivox.infrastructure.config.identity import VAIVOX
 from vaivox.infrastructure.config.settings import VaivoxConfiguration
 from vaivox.infrastructure.dcs.hook_installer import is_dcs_running
@@ -51,6 +51,30 @@ _LOGGER = logging.getLogger(__name__)
 _SUPPORTED_KEYTERM_PROVIDERS = {"elevenlabs", "deepgram", "openai"}
 
 
+def validate_snap_high(required_score: float) -> str | None:
+    """Validate a user-entered ``snap_high`` score before it is persisted.
+
+    ``resolve_snap_thresholds`` (composition) reverts any band set where
+    ``snap_low >= snap_high`` back to the eval-calibrated defaults, so persisting a
+    score at or below :data:`DEFAULT_LOW` is guaranteed to be reverted — saving it
+    while reporting success would be a lie.
+
+    Args:
+        required_score: The requested ``snap_high`` threshold.
+
+    Returns:
+        A human-readable rejection message, or ``None`` when the score is valid.
+    """
+    if required_score <= DEFAULT_LOW:
+        return (
+            f"Snap score must be above {DEFAULT_LOW:.1f} (the abstain floor) — "
+            f"{required_score:.1f} would be reverted to the defaults"
+        )
+    if required_score > 100.0:
+        return f"Snap score must be at most 100.0 — got {required_score:.1f}"
+    return None
+
+
 class VaivoxApp:
     """The VAIVOX window, system-tray icon, and control-server thread."""
 
@@ -75,6 +99,8 @@ class VaivoxApp:
         self.app_data_dir = app_data_dir
         self.exit_event = Event()
         self._vocabulary_refresh_lock = threading.Lock()
+        self._close_lock = threading.Lock()
+        self._closed = False
         self._commands_window: VaivoxCommands | None = None
 
         self.window = Window(
@@ -554,7 +580,14 @@ class VaivoxApp:
 
         The verbose flag is read live by the mission F10 poll, so it takes effect on the
         next poll without a restart; the snap score is hot-applied through the snapper.
+        A score that ``resolve_snap_thresholds`` would revert (at or below the abstain
+        floor) or above 100 is refused with an explanatory status instead of being
+        "saved" and then contradictorily reverted.
         """
+        rejection = validate_snap_high(required_score)
+        if rejection is not None:
+            self.writer.report(f"Settings not saved: {rejection}", StatusLevel.ERROR)
+            return False
         value = f"{required_score:.1f}"
         try:
             self.config.set_custom_settings(
@@ -651,7 +684,16 @@ class VaivoxApp:
         self._close()
 
     def _close(self, *_args: object) -> None:
-        """Close the application: stop the server loop, the tray, and the window."""
+        """Close the application: stop the server loop, the tray, and the window.
+
+        Idempotent: only the first call tears anything down. A re-entry (e.g. the
+        error-escalation path firing after the window is already destroyed) must not
+        destroy the Tk window twice or re-stop the tray icon.
+        """
+        with self._close_lock:
+            if self._closed:
+                return
+            self._closed = True
         _LOGGER.info("Closing application...")
         self.exit_event.set()
         if self.api_server is not None:

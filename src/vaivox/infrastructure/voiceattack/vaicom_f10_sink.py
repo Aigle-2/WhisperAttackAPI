@@ -122,7 +122,15 @@ class UdpVaicomF10ActionSink:
         )
 
     def _current_action_index(self, action: VaicomF10Action) -> int | None:
-        """Resolve ``(path, label)`` from the authoritative menu at dispatch time."""
+        """Resolve ``(path, label)`` from the authoritative menu at dispatch time.
+
+        ``action.menu_path`` distinguishes "unknown" from "root": ``None`` means the
+        surface carries no path information (legacy/log-derived), so the label alone must
+        be unique in the live menu; a tuple — **including the empty tuple for a root-level
+        item** — must match the live entry's path exactly. Treating ``()`` as
+        unconstrained would make a root item collide with a same-label submenu twin and
+        refuse forever.
+        """
         index: int | None
         try:
             if self._live_entries is not None:
@@ -130,7 +138,7 @@ class UdpVaicomF10ActionSink:
                     entry
                     for entry in self._live_entries()
                     if entry.label.casefold() == action.label.casefold()
-                    and (not action.menu_path or entry.path == action.menu_path)
+                    and (action.menu_path is None or entry.path == action.menu_path)
                 ]
                 if len(candidates) != 1:
                     return None

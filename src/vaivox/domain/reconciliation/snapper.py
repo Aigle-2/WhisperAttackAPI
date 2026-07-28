@@ -25,6 +25,10 @@ cut-off:
 - ``best >= HIGH`` **and** ``(best - runner_up) >= MARGIN`` -> **snapped** to the best
   phrase. The runner-up margin is mandatory: never snap when two phrases are similarly
   close, because ambiguity is exactly where a wrong snap fires the wrong command.
+  A **digit-sequence guard** additionally blocks the snap when the query and the best
+  phrase both carry digit tokens but in a different order or with different values
+  (``token_sort_ratio`` scores "waypoint 3 4" vs "waypoint 4 3" at 100, yet they are
+  different commands) — the attempt is forced into the abstain band instead.
 - ``LOW <= best < HIGH`` (or the margin is too small) -> **abstained**: the reconciled
   text is sent unchanged and a near-miss (top-N candidates + scores) is recorded.
 - ``best < LOW`` -> **raw**: the reconciled text is sent unchanged with no near-miss.
@@ -175,7 +179,9 @@ class PhraseSnapper:
 
         An exact (verbatim, after normalization) match short-circuits the bands and snaps
         regardless of the runner-up margin: when the utterance *is* a known command, a
-        different command scoring close by is not a real ambiguity.
+        different command scoring close by is not a real ambiguity. A non-exact candidate
+        whose digit tokens differ from the query's (order or values) never snaps — it is
+        forced into the abstain band regardless of score (see the module docstring).
 
         Args:
             text: The reconciled command text to consider snapping.
@@ -206,11 +212,20 @@ class PhraseSnapper:
             )
 
         scored = _top_scores(query, self._normalized, limit=_NEAR_MISS_LIMIT)
-        best_phrase = self._index[scored[0][1]]
+        best_position = scored[0][1]
+        best_phrase = self._index[best_position]
         best_score = scored[0][0]
         runner_up = scored[1][0] if len(scored) > 1 else 0.0
 
-        if best_score >= self._high and (best_score - runner_up) >= self._margin:
+        # Digit-sequence guard: token_sort_ratio is order-insensitive, so a digit
+        # transposition ("waypoint 3 4" vs "waypoint 4 3") scores 100 while naming a
+        # *different* command. When both sides carry digit tokens and the ordered
+        # sequences differ, never snap — force the abstain band so the attempt lands in
+        # near-miss telemetry instead of firing the wrong command. An exact normalized
+        # match never reaches here (short-circuited above), so equal sequences pass
+        # through unchanged.
+        clears_bands = best_score >= self._high and (best_score - runner_up) >= self._margin
+        if clears_bands and not _digit_sequences_conflict(query, self._normalized[best_position]):
             return SnapResult(
                 decision=SnapDecision.SNAPPED,
                 text=best_phrase,
@@ -218,7 +233,7 @@ class PhraseSnapper:
                 score=best_score,
             )
 
-        if best_score >= self._low:
+        if clears_bands or best_score >= self._low:
             near_misses = tuple(
                 NearMiss(phrase=self._index[position], score=score) for score, position in scored
             )
@@ -257,6 +272,30 @@ def _normalize(text: str) -> str:
         The lowercased, punctuation-folded, whitespace-collapsed phrase.
     """
     return " ".join(_PUNCTUATION.sub(" ", text.lower()).split())
+
+
+def _digit_sequence(text: str) -> tuple[str, ...]:
+    """Return the ordered pure-digit tokens of a normalized phrase."""
+    return tuple(token for token in text.split() if token.isdigit())
+
+
+def _digit_sequences_conflict(query: str, candidate: str) -> bool:
+    """Whether both phrases carry digit tokens whose ordered sequences differ.
+
+    A conflict means the two phrases name different numeric targets (transposed or
+    changed digits), which the order-insensitive scorer cannot see. Phrases where either
+    side has no digit tokens never conflict (unchanged behavior for digit-free snaps).
+
+    Args:
+        query: The normalized utterance.
+        candidate: The normalized candidate phrase.
+
+    Returns:
+        True when both sequences are non-empty and differ in order or values.
+    """
+    query_digits = _digit_sequence(query)
+    candidate_digits = _digit_sequence(candidate)
+    return bool(query_digits) and bool(candidate_digits) and query_digits != candidate_digits
 
 
 def _score(query: str, choice: str) -> float:

@@ -2,6 +2,9 @@
 
 from __future__ import annotations
 
+import pytest
+
+from vaivox.application.ports import SpeechToTextError
 from vaivox.infrastructure.config.settings import VaivoxConfiguration
 from vaivox.infrastructure.stt.elevenlabs import ElevenLabsBackend
 from vaivox.infrastructure.stt.keyterms import SttKeyterms
@@ -64,3 +67,54 @@ def test_elevenlabs_keyterm_space_limit_is_configurable(tmp_path) -> None:
     backend = ElevenLabsBackend(config, keyterms)
 
     assert backend._budgeted_keyterms() == ["Alpha Bravo Charlie Delta Echo Foxtrot"]
+
+
+def _make_backend(tmp_path) -> ElevenLabsBackend:
+    config = make_config(tmp_path, "stt_backend=elevenlabs\n")
+    return ElevenLabsBackend(config, SttKeyterms(config, EmptyVocabulary()))
+
+
+def test_extract_text_returns_string_text_unchanged(tmp_path) -> None:
+    backend = _make_backend(tmp_path)
+
+    assert backend._extract_text({"text": "ok"}) == "ok"
+    assert backend._extract_text({"text": ""}) == ""
+
+
+def test_extract_text_null_text_becomes_blank_not_the_literal_none(tmp_path) -> None:
+    # BUG regression: {"text": null} used to be str()-ified into the literal command
+    # "None", which passed the blank check and got dispatched. It must be treated as
+    # silence ("") so the calm blank-audio path runs.
+    backend = _make_backend(tmp_path)
+
+    assert backend._extract_text({"text": None}) == ""
+
+
+def test_extract_text_non_string_text_becomes_blank(tmp_path) -> None:
+    backend = _make_backend(tmp_path)
+
+    assert backend._extract_text({"text": 42}) == ""
+    assert backend._extract_text({"text": {"nested": "junk"}}) == ""
+
+
+def test_extract_text_non_string_text_falls_through_to_transcripts(tmp_path) -> None:
+    backend = _make_backend(tmp_path)
+
+    payload = {"text": None, "transcripts": [{"text": "Texaco"}, {"text": "request rejoin"}]}
+
+    assert backend._extract_text(payload) == "Texaco request rejoin"
+
+
+def test_extract_text_transcripts_ignore_non_string_entries(tmp_path) -> None:
+    backend = _make_backend(tmp_path)
+
+    payload = {"transcripts": [{"text": None}, {"text": 7}, "junk", {"text": "ok"}]}
+
+    assert backend._extract_text(payload) == "ok"
+
+
+def test_extract_text_without_any_transcript_field_raises_typed_error(tmp_path) -> None:
+    backend = _make_backend(tmp_path)
+
+    with pytest.raises(SpeechToTextError):
+        backend._extract_text({"unexpected": "shape"})

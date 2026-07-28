@@ -21,6 +21,12 @@ DEFAULT_HOST = "127.0.0.1"
 DEFAULT_PORT = 65432
 _LOCALHOST_NAMES = {"localhost"}
 
+#: How long an accepted connection may stay silent before it is dropped. Accepted
+#: sockets do NOT inherit the listener's timeout, so without their own deadline a
+#: client that connects and sends nothing would block ``recv`` forever and wedge
+#: the whole control loop (no further start/stop/shutdown until process restart).
+DEFAULT_CONNECTION_TIMEOUT_SECONDS = 2.0
+
 
 def _is_loopback_host(host: str) -> bool:
     """Return whether ``host`` names a local loopback bind address."""
@@ -47,6 +53,7 @@ class ControlSocketServer:
         on_startup: Callable[[], bool] | None = None,
         host: str = DEFAULT_HOST,
         port: int = DEFAULT_PORT,
+        connection_timeout: float = DEFAULT_CONNECTION_TIMEOUT_SECONDS,
     ) -> None:
         """Wire the command callbacks and socket configuration.
 
@@ -62,6 +69,8 @@ class ControlSocketServer:
                 return aborts the server before it binds.
             host: The bind address.
             port: The bind port.
+            connection_timeout: Seconds an accepted connection may stay silent
+                before it is dropped and the accept loop continues.
         """
         self._on_start = on_start
         self._on_stop = on_stop
@@ -72,6 +81,7 @@ class ControlSocketServer:
         self._on_startup = on_startup
         self._host = host
         self._port = port
+        self._connection_timeout = connection_timeout
 
     def handle_command(self, raw_command: str) -> None:
         """Dispatch a single received command string to the matching use case."""
@@ -82,6 +92,10 @@ class ControlSocketServer:
         elif command == "stop":
             self._on_stop()
         elif command == "shutdown":
+            # Flush the in-flight recording BEFORE the shutdown callback tears down
+            # the UI: the stop flow reports through widgets that no longer exist
+            # afterwards, which would lose the last command in an exception cascade.
+            self._flush_in_flight_recording()
             self._on_shutdown()
         else:
             _LOGGER.warning("Unknown command: %s", command)
@@ -112,19 +126,42 @@ class ControlSocketServer:
             while not self._exit_event.is_set():
                 try:
                     conn, _ = server_socket.accept()
-                    with conn:
-                        data = conn.recv(1024).decode("utf-8")
-                        if data:
-                            self.handle_command(data)
                 except TimeoutError:
                     continue
                 except Exception as error:
                     _LOGGER.error("Socket error: %s", error)
                     self._reporter.report(f"Socket error: {error}", StatusLevel.ERROR)
                     continue
+                try:
+                    with conn:
+                        # Accepted sockets do not inherit the listener's timeout
+                        # (they are blocking); a per-connection deadline keeps a
+                        # silent client from wedging the whole loop.
+                        conn.settimeout(self._connection_timeout)
+                        data = conn.recv(1024).decode("utf-8")
+                        if data:
+                            self.handle_command(data)
+                except TimeoutError:
+                    _LOGGER.warning(
+                        "Control connection sent nothing within %.1fs; dropping it.",
+                        self._connection_timeout,
+                    )
+                except Exception as error:
+                    _LOGGER.error("Socket error: %s", error)
+                    self._reporter.report(f"Socket error: {error}", StatusLevel.ERROR)
 
-        if self._is_recording():
-            self._on_stop()
+        # Backstop only: the shutdown command already flushed before the UI closed.
+        # Never let a late flush failure (e.g. reporting through a destroyed window)
+        # crash the server thread on its way out.
+        self._flush_in_flight_recording()
 
         _LOGGER.info("Server has shut down cleanly.")
         self._reporter.report("Server has shut down cleanly.")
+
+    def _flush_in_flight_recording(self) -> None:
+        """Stop-and-reconcile an in-flight recording; a failure never propagates."""
+        try:
+            if self._is_recording():
+                self._on_stop()
+        except Exception:
+            _LOGGER.exception("Failed to flush the in-flight recording at shutdown.")

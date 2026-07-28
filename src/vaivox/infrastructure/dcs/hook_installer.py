@@ -30,6 +30,10 @@ _LOGGER = logging.getLogger(__name__)
 #: Bump when the Lua changes so :meth:`ensure_installed` replaces an older deployed block.
 #: (``ensure_installed`` also compares the full rendered content, so any Lua change
 #: redeploys even without a bump — the version documents the wire behavior in the panel.)
+#: v11 retries the VAICOM scanner install on the GUI frame callback for a bounded window
+#: when ``vaicom.init.start`` is absent at load (VAICOM absent/reordered/renamed), and
+#: sends a distinct ``scanner_unavailable`` marker when it never appears — so a dead
+#: menu link is loud in VAIVOX instead of diagnosable only via the status file.
 #: v10 salts the session id (table address + ``os.time`` when reachable + a second, later
 #: table address) so a DCS restart can never reuse the previous process's session id — a
 #: bare-address collision would restart ``revision`` below the listener's floor and leave
@@ -40,7 +44,7 @@ _LOGGER = logging.getLogger(__name__)
 #: v7 periodically re-sends the settled snapshot at the same menu revision so a VAIVOX
 #: process restarted after DCS can establish a fresh live handshake. v6 introduced the scan
 #: of the authoritative ``data.menuOther`` tree that VAICOM itself exports.
-_HOOK_VERSION = "v10"
+_HOOK_VERSION = "v11"
 
 #: Suffix of the one-shot backup written next to the panel before the first rewrite.
 #: Never overwritten once present, so it preserves the pristine pre-hook panel for a
@@ -49,6 +53,12 @@ _BACKUP_SUFFIX = ".vaivox-backup"
 
 #: Maximum wait for a newly started VAIVOX listener to receive the current DCS snapshot.
 _HEARTBEAT_SECONDS = 5
+
+#: How long the hook keeps re-checking for VAICOM's ``vaicom.init.start`` seam on the GUI
+#: frame callback before giving up and sending the ``scanner_unavailable`` marker. A frame
+#: budget (``* 60`` frames/second) bounds the wait even when no monotonic clock is
+#: reachable in the sanitized GUI environment.
+_SCANNER_WAIT_SECONDS = 60
 
 #: Largest snapshot payload the hook sends in one UDP datagram. The IPv4 UDP maximum is
 #: 65,507 bytes; a margin keeps the check conservative. Larger payloads would be dropped
@@ -125,6 +135,7 @@ local _vaivox_ok, _vaivox_err = base.pcall(function()
   local entries = {{}}
   local aircraft = nil
   local heartbeat_seconds = {heartbeat_seconds}
+  local scanner_wait_seconds = {scanner_wait_seconds}
 
   local function monotonic_now()
     if base.os and base.os.clock then
@@ -291,24 +302,84 @@ local _vaivox_ok, _vaivox_err = base.pcall(function()
     poll_menu()
   end
 
-  local original_start = base.vaicom and base.vaicom.init and base.vaicom.init.start
-  local original_stop = base.vaicom and base.vaicom.init and base.vaicom.init.stop
-  if original_start then
+  local scanner_installed = false
+  local function try_install_scanner()
+    local init = base.vaicom and base.vaicom.init
+    local original_start = init and init.start
+    if not original_start then return false end
+    local original_stop = init and init.stop
     base.vaicom.init.start = function(self, ...)
       local result = original_start(self, ...)
       install_poll()
       return result
     end
+    if original_stop then
+      base.vaicom.init.stop = function(self, ...)
+        base.pcall(function() Gui.RemoveUpdateCallback(poll_menu) end)
+        return original_stop(self, ...)
+      end
+    end
+    scanner_installed = true
+    return true
   end
-  if original_stop then
-    base.vaicom.init.stop = function(self, ...)
-      base.pcall(function() Gui.RemoveUpdateCallback(poll_menu) end)
-      return original_stop(self, ...)
+
+  local function send_scanner_unavailable()
+    -- A distinct marker so the VAIVOX listener can warn "scanner inactive" loudly
+    -- instead of a silent dead link for the whole DCS run.
+    local ok_marker, marker = base.pcall(function()
+      return JSON:encode({{
+        type = "vaivox.f10menu",
+        protocol = 2,
+        kind = "scanner_unavailable",
+        session = session,
+      }})
+    end)
+    if ok_marker and sock then base.pcall(function() sock:send(marker) end) end
+    _vaivox_report(
+      "scanner_unavailable: vaicom.init.start not found within " ..
+      base.tostring(scanner_wait_seconds) .. "s", true)
+  end
+
+  -- Bounded retry: VAICOM may (re)create base.vaicom.init after this block loads
+  -- (load-order differences, VAICOM updates). Re-check on the same GUI frame callback
+  -- poll_menu uses; give up after scanner_wait_seconds (frame budget when no clock).
+  local scanner_deadline = nil
+  local scanner_frames_left = scanner_wait_seconds * 60
+  local scanner_watch = nil
+  scanner_watch = function()
+    base.pcall(function()
+      if scanner_installed then
+        Gui.RemoveUpdateCallback(scanner_watch)
+        return
+      end
+      if try_install_scanner() then
+        Gui.RemoveUpdateCallback(scanner_watch)
+        _vaivox_report("scanner installed after retry {version}", false)
+        return
+      end
+      local now = monotonic_now()
+      if scanner_deadline == nil and now ~= nil then
+        scanner_deadline = now + scanner_wait_seconds
+      end
+      scanner_frames_left = scanner_frames_left - 1
+      local timed_out = scanner_frames_left <= 0 or
+        (scanner_deadline ~= nil and now ~= nil and now >= scanner_deadline)
+      if timed_out then
+        Gui.RemoveUpdateCallback(scanner_watch)
+        send_scanner_unavailable()
+      end
+    end)
+  end
+
+  if not try_install_scanner() then
+    local ok_watch = base.pcall(function() Gui.AddUpdateCallback(scanner_watch) end)
+    if not ok_watch then
+      send_scanner_unavailable()
     end
   end
 
   _vaivox_report(
-    "loaded {version} scanner=" .. base.tostring(original_start ~= nil) ..
+    "loaded {version} scanner=" .. base.tostring(scanner_installed) ..
     " sock=" .. base.tostring(sock ~= nil) .. " session=" .. session,
     false
   )
@@ -324,6 +395,7 @@ def render_hook(port: int = DEFAULT_MENU_PORT, version: str = _HOOK_VERSION) -> 
         version=version,
         port=port,
         heartbeat_seconds=_HEARTBEAT_SECONDS,
+        scanner_wait_seconds=_SCANNER_WAIT_SECONDS,
         max_datagram_bytes=_MAX_DATAGRAM_BYTES,
     )
 

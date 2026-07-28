@@ -111,6 +111,53 @@ def test_later_matched_flags_a_transient_mishearing() -> None:
     assert report.entries[0].later_matched is True
 
 
+def test_match_before_persistent_regressions_is_not_later_matched() -> None:
+    # Regression: an utterance that matched early and then keeps failing (menu rebuilt,
+    # entry evicted) is a real current gap — the old match must not flag it transient.
+    events = [
+        _event("flex north", matched=True),
+        _event("flex north", matched=False),
+        _event("flex north", snap_decision="abstained", candidate="FLEX NORTH", score=80.0),
+    ]
+
+    report = build_near_miss_report(events)
+
+    assert len(report.entries) == 1
+    assert report.entries[0].later_matched is False
+
+
+def test_regressions_then_match_is_later_matched() -> None:
+    events = [
+        _event("flex north", matched=False),
+        _event("flex north", snap_decision="abstained"),
+        _event("flex north", matched=True),
+    ]
+
+    report = build_near_miss_report(events)
+
+    assert report.entries[0].later_matched is True
+
+
+def test_interleaved_later_matched_is_judged_by_the_last_failure() -> None:
+    # fail, match, fail: the last event is a failure, so the earlier match is stale.
+    events = [
+        _event("mormon mesa", matched=False),
+        _event("mormon mesa", matched=True),
+        _event("mormon mesa", matched=False),
+    ]
+
+    report = build_near_miss_report(events)
+
+    assert report.entries[0].later_matched is False
+
+    # fail, match, fail, match: the last failure IS followed by a match.
+    events.append(_event("mormon mesa", matched=True))
+
+    report = build_near_miss_report(events)
+
+    assert report.entries[0].later_matched is True
+
+
 def test_candidates_merge_snap_candidate_and_near_misses() -> None:
     events = [
         _event(
@@ -131,6 +178,35 @@ def test_candidates_merge_snap_candidate_and_near_misses() -> None:
         "Texaco request fuel",
     ]
     assert candidates[0].count == 1
+
+
+def test_candidate_casing_variants_merge_into_one_row() -> None:
+    # Regression: the per-event dedup normalizes, but the aggregate must too — casing
+    # variants of the same candidate across events must not fork into separate rows
+    # (and eat max_candidates slots).
+    events = [
+        _event(
+            "texaco request rejon",
+            snap_decision="abstained",
+            candidate="Texaco request rejoin",
+            score=80.0,
+        ),
+        _event(
+            "texaco request rejon",
+            snap_decision="abstained",
+            candidate="TEXACO REQUEST REJOIN",
+            score=86.0,
+        ),
+    ]
+
+    report = build_near_miss_report(events)
+
+    candidates = report.entries[0].candidates
+    assert len(candidates) == 1
+    # Counts sum across the variants; the first-seen raw form is displayed.
+    assert candidates[0].phrase == "Texaco request rejoin"
+    assert candidates[0].count == 2
+    assert candidates[0].best_score == 86.0
 
 
 def test_entries_sort_by_occurrences_then_score_and_are_capped() -> None:

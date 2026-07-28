@@ -69,3 +69,55 @@ def test_migration_seeds_the_repository_and_is_idempotent(tmp_path):
     migrate_legacy_vocabulary({"kb": "Kobuleti"}, ["Senaki", "Texaco"], repository, WHEN)
     assert len(repository.load(VocabularyKind.FUZZY_WORD)) == 2
     assert len(repository.load(VocabularyKind.WORD_MAPPING)) == 1
+
+
+def test_rerun_is_silent_per_entry_with_one_summary_line(tmp_path, caplog):
+    # The migration runs on EVERY startup: an unchanged re-run must not warn once per
+    # entry (hundreds of log lines per boot) — it logs one INFO summary instead.
+    repository = JsonlVocabularyRepository(str(tmp_path))
+    migrate_legacy_vocabulary({"kb": "Kobuleti"}, ["Senaki", "Texaco"], repository, WHEN)
+
+    with caplog.at_level("INFO"):
+        migrate_legacy_vocabulary({"kb": "Kobuleti"}, ["Senaki", "Texaco"], repository, WHEN)
+
+    warnings = [record for record in caplog.records if record.levelname == "WARNING"]
+    assert warnings == []  # no per-entry "already exists" noise
+    summaries = [record for record in caplog.records if "Vocabulary migration:" in record.message]
+    assert len(summaries) == 1
+    assert "3 legacy entrie(s) (0 new, 3 already present)" in summaries[0].getMessage()
+
+
+def test_same_fuzzy_word_in_both_legacy_locations_yields_one_entry(tmp_path):
+    # Cross-location (and case-insensitive) dedup happens in the loader, so the same
+    # word listed in both legacy directories never becomes a duplicate -2-suffixed entry.
+    from vaivox.infrastructure.vocabulary.legacy_files import load_legacy_vocabulary
+
+    first = tmp_path / "first"
+    second = tmp_path / "second"
+    first.mkdir()
+    second.mkdir()
+    (first / "fuzzy_words.txt").write_text("Kobuleti\nSenaki\n", encoding="utf-8")
+    (second / "fuzzy_words.txt").write_text("KOBULETI\nTexaco\n", encoding="utf-8")
+
+    word_mappings, fuzzy_words = load_legacy_vocabulary([str(first), str(second)])
+
+    assert fuzzy_words == ["Kobuleti", "Senaki", "Texaco"]  # first-seen casing wins
+
+    repository = JsonlVocabularyRepository(str(tmp_path / "data"))
+    migrate_legacy_vocabulary(word_mappings, fuzzy_words, repository, WHEN)
+    assert [g.id for g in repository.load(VocabularyKind.FUZZY_WORD)] == [
+        "kobuleti",
+        "senaki",
+        "texaco",
+    ]  # no "kobuleti-2"
+
+
+def test_same_replacement_with_different_casing_collapses_into_one_mapping():
+    # Two locations spelling the same replacement differently must not create a
+    # duplicate "-2" entry: mappings group by casefolded term, first casing wins.
+    entries = legacy_to_entries({"kb": "Kobuleti", "kobby": "KOBULETI"}, [])
+
+    assert len(entries) == 1
+    assert entries[0].id == "kobuleti"
+    assert entries[0].term == "Kobuleti"
+    assert entries[0].aliases == ("kb", "kobby")

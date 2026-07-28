@@ -18,17 +18,26 @@ def load_legacy_vocabulary(locations: Sequence[str]) -> tuple[dict[str, str], li
 
     Args:
         locations: Directories to scan in priority order. Later mappings override earlier
-            mappings; fuzzy words are appended in order.
+            mappings; fuzzy words are appended in order. Identical fuzzy words
+            (case-insensitively) within or across locations are de-duplicated —
+            first-seen casing wins — so migrating both locations at startup never
+            produces duplicate ``-2``-suffixed entries for the same word.
 
     Returns:
         ``(word_mappings, fuzzy_words)`` parsed from any existing legacy files.
     """
     word_mappings: dict[str, str] = {}
     fuzzy_words: list[str] = []
+    seen_fuzzy: set[str] = set()
     for location in locations:
         directory = Path(location)
         word_mappings.update(_load_word_mappings(directory / "word_mappings.txt"))
-        fuzzy_words.extend(_load_fuzzy_words(directory / "fuzzy_words.txt"))
+        for word in _load_fuzzy_words(directory / "fuzzy_words.txt"):
+            key = word.casefold()
+            if key in seen_fuzzy:
+                continue
+            seen_fuzzy.add(key)
+            fuzzy_words.append(word)
     return word_mappings, fuzzy_words
 
 

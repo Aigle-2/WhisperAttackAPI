@@ -13,5 +13,8 @@
 {"raw_stt": "Nellis Tower say again", "expected_label": "Repeat last transmission", "tags": ["mission_f10", "ai_atc", "real_operator", "intent"]}
 {"raw_stt": "Set callsign digit six", "expected_label": "6", "tags": ["mission_f10", "ai_atc", "anchored_callsign", "numeric_distractors"]}
 {"raw_stt": "Sets callsign Chaos", "expected_label": "Chaos", "tags": ["mission_f10", "ai_atc", "real_operator", "anchored_callsign", "stt_inflection"]}
+{"raw_stt": "Tower Lion 5 request clearance to cross runway 21", "expected_label": "Request Runway Crossing", "tags": ["mission_f10", "ai_atc", "intent", "runway_crossing"]}
+{"raw_stt": "Tower Lion 5 number one full stop", "expected_label": "Full Stop", "tags": ["mission_f10", "ai_atc", "intent", "landing_option"]}
+{"raw_stt": "Clearance Lion 5 request clearance FORGE 4", "expected_label": "FORGE 4", "tags": ["mission_f10", "ai_atc", "clearance_route"]}
 {"raw_stt": "Yup", "expected_label": "Yup", "tags": ["mission_f10", "ai_atc", "single_token_reply"]}
 {"raw_stt": "Negative", "expected_label": "Negative", "tags": ["mission_f10", "ai_atc", "single_token_reply"]}

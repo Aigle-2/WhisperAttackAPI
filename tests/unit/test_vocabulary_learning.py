@@ -58,6 +58,23 @@ def test_score_gate_drops_a_low_confidence_candidate() -> None:
     assert propose_from_near_miss("texaco rejon", [("Unrelated command", 25.0)]) is None
 
 
+def test_dissimilar_cleaned_alias_is_rejected_despite_high_snap_score() -> None:
+    # The caller's snap score is measured on the POST-fuzzy text, but the alias learned
+    # here is the PRE-fuzzy cleaned text. A high snap score must not let a dissimilar
+    # raw alias through: the alias itself is rescored against the term and gated too.
+    proposal = propose_from_near_miss("utterance zero", [("Alpha Command", 80.0)])
+
+    assert proposal is None
+
+
+def test_similar_cleaned_alias_still_passes_both_gates() -> None:
+    # Sanity companion: an alias that genuinely resembles the term passes both gates.
+    proposal = propose_from_near_miss("alpha comand", [("Alpha Command", 80.0)])
+
+    assert proposal is not None
+    assert proposal.nearest_phrase == "Alpha Command"
+
+
 def test_same_term_learned_entry_is_merged_not_duplicated() -> None:
     # A recurring near-miss toward an already-learned term reuses the entry's id, so the
     # repository merges the new alias in instead of accumulating -2/-3 duplicates.

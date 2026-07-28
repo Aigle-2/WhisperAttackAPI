@@ -108,6 +108,97 @@ def test_forget_word_mapping_removes_only_learned_entries(tmp_path) -> None:
     assert vocabulary.get_word_mappings() == {"tawa": "Tower"}
 
 
+def test_whitespace_variant_of_a_curated_alias_is_a_collision(tmp_path) -> None:
+    # BUG 8: the collision check must use the shared normalized key (casefold +
+    # whitespace collapse). A curated alias with a double internal space collides with
+    # the learned single-space variant — they are the same spoken alias.
+    repo = JsonlVocabularyRepository(str(tmp_path))
+    repo.add(
+        VocabularyEntry(
+            id="rejoin",
+            kind=VocabularyKind.WORD_MAPPING,
+            term="Texaco request rejoin",
+            aliases=("texaco  rejon",),  # double internal space
+        ),
+        FakeClock().now(),
+    )
+    repo.add(_learned("learned-hijack", "Something else", ("texaco rejon",)), FakeClock().now())
+    vocabulary = RepositoryReconciliationVocabulary(repo)
+
+    assert vocabulary.get_learned_word_mappings() == {}  # the learned variant is dropped
+
+
+def test_duplicate_learned_alias_across_entries_warns_and_keeps_first(tmp_path, caplog) -> None:
+    # Defensive: the write paths prevent this, but if two LEARNED entries ever share an
+    # alias, the projection must warn instead of silently letting last-in-file win.
+    repo = JsonlVocabularyRepository(str(tmp_path))
+    repo.add(_learned("learned-a", "Texaco request rejoin", ("texaco rejon",)), FakeClock().now())
+    repo.add(_learned("learned-b", "Texaco request fuel", ("Texaco  Rejon",)), FakeClock().now())
+    vocabulary = RepositoryReconciliationVocabulary(repo)
+
+    with caplog.at_level("WARNING"):
+        mappings = vocabulary.get_learned_word_mappings()
+
+    assert mappings == {"texaco rejon": "Texaco request rejoin"}  # first entry wins
+    assert any("Duplicate learned alias" in record.message for record in caplog.records)
+
+
+def test_duplicate_curated_alias_across_entries_warns_and_keeps_first(tmp_path, caplog) -> None:
+    repo = JsonlVocabularyRepository(str(tmp_path))
+    repo.add(
+        VocabularyEntry(
+            id="tower", kind=VocabularyKind.WORD_MAPPING, term="Tower", aliases=("tawa",)
+        ),
+        FakeClock().now(),
+    )
+    repo.add(
+        VocabularyEntry(
+            id="tower-two", kind=VocabularyKind.WORD_MAPPING, term="Other", aliases=("tawa",)
+        ),
+        FakeClock().now(),
+    )
+    vocabulary = RepositoryReconciliationVocabulary(repo)
+
+    with caplog.at_level("WARNING"):
+        mappings = vocabulary.get_word_mappings()
+
+    assert mappings == {"tawa": "Tower"}  # first entry wins, deterministically
+    assert any("Duplicate curated alias" in record.message for record in caplog.records)
+
+
+class _CountingRepository:
+    """Wrap a repository and count ``load`` calls (the projection must load once)."""
+
+    def __init__(self, inner) -> None:
+        self._inner = inner
+        self.loads = 0
+
+    def load(self, kind):
+        self.loads += 1
+        return self._inner.load(kind)
+
+
+def test_learned_projection_uses_a_single_load(tmp_path) -> None:
+    repo = JsonlVocabularyRepository(str(tmp_path))
+    repo.add(
+        VocabularyEntry(
+            id="tower", kind=VocabularyKind.WORD_MAPPING, term="Tower", aliases=("tawa",)
+        ),
+        FakeClock().now(),
+    )
+    repo.add(
+        _learned("learned-rejoin", "Texaco request rejoin", ("texaco rejon",)), FakeClock().now()
+    )
+    counting = _CountingRepository(repo)
+    vocabulary = RepositoryReconciliationVocabulary(counting)
+
+    vocabulary.get_learned_word_mappings()
+
+    # Curated (for the collision check) and learned entries come from ONE snapshot,
+    # not two racy loads.
+    assert counting.loads == 1
+
+
 def test_add_word_mapping_extends_existing_default_entry(tmp_path) -> None:
     defaults = tmp_path / "defaults"
     data = tmp_path / "data"

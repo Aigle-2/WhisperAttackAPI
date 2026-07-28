@@ -70,6 +70,26 @@ def test_strip_punctuation_removes_marks_and_collapses_whitespace() -> None:
     assert strip_punctuation("Overlord!!   bogey??") == "Overlord bogey"
 
 
+@pytest.mark.parametrize(
+    ("raw", "expected"),
+    [
+        # Regression: the old regex never removed punctuation followed by a word char.
+        ("don't", "dont"),
+        ("10,000 feet", "10000 feet"),
+        ("!!alpha", "alpha"),
+        ("A/A refuel", "A A refuel"),
+        # Intra-word hyphens are deliberately kept (pinned by the pipeline golden).
+        ("Overlord!! bogey-dope??", "Overlord bogey-dope"),
+        # Typographic apostrophe (U+2019) behaves like the ASCII one.
+        ("don" + chr(0x2019) + "t stop", "dont stop"),
+        # Stray hyphens (not between word chars) fold to a space.
+        ("copy - out", "copy out"),
+    ],
+)
+def test_strip_punctuation_regressions(raw: str, expected: str) -> None:
+    assert strip_punctuation(raw) == expected
+
+
 # --- numbers ---------------------------------------------------------------
 @pytest.mark.parametrize(
     ("raw", "expected"),
@@ -78,6 +98,15 @@ def test_strip_punctuation_removes_marks_and_collapses_whitespace() -> None:
         ("button five", "button 5"),
         ("waypoint 3-4", "waypoint 3 4"),
         ("squawk 0123", "squawk 0 1 2 3"),
+        # Regression: ordinals are qualifiers, not values — text2digits used to convert
+        # them as cardinals and fuse them with neighboring numbers ("1 2", "3 1").
+        ("stand by one second", "stand by 1 second"),
+        ("the third one", "the third 1"),
+        ("cleared for the second approach", "cleared for the second approach"),
+        ("Second approach approved", "Second approach approved"),
+        # Regression: the digit-group comma is dropped before the leading-zero splitter,
+        # so "10,000" never degrades into a standalone "000" run.
+        ("descend to 10,000 feet", "descend to 10000 feet"),
     ],
 )
 def test_words_to_digits(raw: str, expected: str) -> None:
@@ -127,6 +156,33 @@ def test_fuzzy_abstains_below_threshold() -> None:
     )
 
 
+def test_fuzzy_preserves_trailing_digit_suffix() -> None:
+    # Regression: WRatio partial matching replaced "texaco11" with "Texaco", silently
+    # deleting the flight number. The stem is corrected and the digits re-emitted.
+    assert (
+        correct_dcs_and_phonetics_separately(
+            "texaco11 request rejoin", FUZZY_WORDS, PHONETIC_ALPHABET
+        )
+        == "Texaco 11 request rejoin"
+    )
+
+
+def test_fuzzy_corrects_misheard_stem_with_digit_suffix() -> None:
+    assert (
+        correct_dcs_and_phonetics_separately("kobuletti2 tower", FUZZY_WORDS, PHONETIC_ALPHABET)
+        == "Kobuleti 2 tower"
+    )
+
+
+def test_fuzzy_does_not_swallow_token_containing_vocab_word() -> None:
+    # Regression: WRatio's partial alignment scored "texacotower" ~90 against "Texaco";
+    # the full-string ratio leaves a token that merely contains a vocab word alone.
+    assert (
+        correct_dcs_and_phonetics_separately("texacotower inbound", FUZZY_WORDS, PHONETIC_ALPHABET)
+        == "texacotower inbound"
+    )
+
+
 # --- pipeline (golden characterization) ------------------------------------
 @pytest.mark.parametrize(
     ("raw", "expected"),
@@ -135,16 +191,28 @@ def test_fuzzy_abstains_below_threshold() -> None:
         ("tune U L M B and I F F", "tune ULMB and IFF"),
         ("set heading two seven zero", "set heading 270"),
         ("contact on button five", "contact on button 5"),
-        ("frequency one two four point five", "frequency 124 .5"),
+        # Deliberate golden update (punctuation-regex fix): the old output "124 .5" kept
+        # a stray period glued to the digit — itself the strip_punctuation bug. The
+        # rewritten step folds the period to a space like any other mark.
+        ("frequency one two four point five", "frequency 124 5"),
         ("squawk 0123", "squawk 0 1 2 3"),
         ("go to waypoint 3-4", "go to waypoint 3 4"),
         ("inter the pattern", "Enter the pattern"),
         ("Overlord!! bogey-dope??", "Overlord bogey-dope"),
         ("note request startup", "note request startup"),
+        ("descend to 10,000 feet", "descend to 10000 feet"),
+        ("stand by one second", "stand by 1 second"),
+        ("don't answer", "dont answer"),
     ],
 )
 def test_clean_transcription_golden(raw: str, expected: str) -> None:
     assert clean_transcription(raw, WORD_MAPPINGS) == expected
+
+
+def test_reconcile_preserves_flight_number_suffix() -> None:
+    result = reconcile("texaco11 request rejoin", {}, FUZZY_WORDS, PHONETIC_ALPHABET)
+
+    assert result.command_text == "Texaco 11 request rejoin"
 
 
 def test_reconcile_returns_staged_result() -> None:

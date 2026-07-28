@@ -94,13 +94,18 @@ class VaicomF10Action:
         command_id: VAICOM's generated command id from the log, when present.
         action_index: DCS/VAICOM action index from the imported menu item, when present.
         menu_path: Authoritative submenu path reported by the live DCS panel hook.
+            ``None`` means the path is **unknown** (a legacy/log-derived surface with no
+            live-map information), so send-time resolution may match by label alone. An
+            empty tuple is a real path: the item sits directly under the F10 root and
+            must match a root-level live entry exactly — it is never an "any path"
+            wildcard.
     """
 
     identifier: str
     label: str
     command_id: int | None = None
     action_index: int | None = None
-    menu_path: tuple[str, ...] = ()
+    menu_path: tuple[str, ...] | None = None
 
     @property
     def target_kind(self) -> DispatchTargetKind:

@@ -62,11 +62,14 @@ def main() -> None:
 
     app_path = _resolve_app_path()
     app_data_dir = _resolve_app_data_dir(VAIVOX.data_dir_name)
-    _start_logging(app_data_dir, VAIVOX.log_file_name)
 
     lock_file = os.path.join(app_data_dir, VAIVOX.instance_lock_name)
     try:
         with PidFile(lock_file):
+            # Logging truncates the log file (filemode="w"), so it must only start
+            # AFTER the single-instance lock is held: a double-launch would otherwise
+            # wipe the live instance's log before exiting "already running".
+            _start_logging(app_data_dir, VAIVOX.log_file_name)
             app = VaivoxApp(app_path, app_data_dir)
             app.run()
     except PidFileError:

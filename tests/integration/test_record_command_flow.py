@@ -193,6 +193,11 @@ class FakeVocabularyRepository:
     def mark_used(self, ids, when):
         self.marked.append((tuple(ids), when))
 
+    def mutate(self, kind, mutator):
+        changed = mutator(self.load(kind))
+        if changed is not None:
+            self._entries[kind] = list(changed)
+
 
 class FakeTelemetryReader:
     """Adapts a recorded-outcome list to the ``TelemetryReader`` port for ComputeMetrics."""
@@ -766,6 +771,53 @@ def test_shutdown_invokes_callback():
     assert any("shutdown" in message.lower() for message in reporter.messages())
 
 
+def test_shutdown_flushes_in_flight_recording_before_requesting_ui_close():
+    # BUG regression: request_shutdown destroys the Tk window synchronously, so an
+    # in-flight recording flushed afterwards reported through destroyed widgets and
+    # was lost. The flush must run strictly BEFORE the close callback.
+    reporter = FakeReporter()
+    calls = []
+
+    Shutdown(
+        lambda: calls.append("close"),
+        reporter,
+        is_recording=lambda: "flush" not in calls,
+        flush_recording=lambda: calls.append("flush"),
+    ).execute()
+
+    assert calls == ["flush", "close"]
+
+
+def test_shutdown_skips_flush_when_not_recording():
+    calls = []
+
+    Shutdown(
+        lambda: calls.append("close"),
+        FakeReporter(),
+        is_recording=lambda: False,
+        flush_recording=lambda: calls.append("flush"),
+    ).execute()
+
+    assert calls == ["close"]
+
+
+def test_shutdown_flush_failure_still_requests_ui_close():
+    calls = []
+
+    def failing_flush():
+        calls.append("flush")
+        raise RuntimeError("boom mid-flush")
+
+    Shutdown(
+        lambda: calls.append("close"),
+        FakeReporter(),
+        is_recording=lambda: True,
+        flush_recording=failing_flush,
+    ).execute()
+
+    assert calls == ["flush", "close"]
+
+
 # -- return channel: match capture + usage stamping (ADR-0006) -----------------------
 
 
@@ -918,3 +970,38 @@ def test_simulate_utterance_routes_note_to_kneeboard():
     assert command_sink.sent == []
     assert outcome.destination == "kneeboard"
     assert outcome.snap is None
+
+
+@pytest.mark.parametrize("text", ["", "   "])
+def test_simulate_utterance_empty_command_routes_nothing(text):
+    # BUG regression: POST /reconcile/simulate {"text": ""} used to run the resolver
+    # and snapper on "" and dispatch an empty command to VoiceAttack. Simulate must
+    # apply the same empty-command guard as the PTT flow.
+    command_sink = FakeCommandSink()
+    kneeboard = FakeKneeboardSink()
+    surface_matcher = FakeSurfaceMatcher()
+    telemetry = FakeTelemetry()
+    reporter = FakeReporter()
+    dispatcher = FakeCommandDispatcher(command_sink)
+    use_case = SimulateUtterance(
+        FakeConfig(),
+        surface_matcher,
+        PhraseSnapper(["Texaco request rejoin"]),
+        dispatcher,
+        kneeboard,
+        telemetry,
+        reporter,
+        FakeVocabularyRepository(),
+        FakeClock(),
+    )
+
+    outcome = use_case.execute(text)
+
+    assert command_sink.sent == []
+    assert dispatcher.f10_sent == []
+    assert kneeboard.sent == []
+    assert surface_matcher.queries == []  # the resolver never sees the empty command
+    assert telemetry.outcomes == []
+    assert outcome.destination == "none"
+    assert outcome.sent_text == ""
+    assert any("nothing dispatched" in message for message in reporter.messages())

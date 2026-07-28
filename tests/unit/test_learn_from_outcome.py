@@ -25,23 +25,32 @@ class FakeClock:
 
 
 class FakeRepository:
-    def __init__(self, *, fail_on_add: bool = False) -> None:
+    def __init__(self, *, fail_on_add: Exception | None = None, entries=()) -> None:
         self.added: list[tuple[VocabularyEntry, datetime]] = []
+        self.mutations: list[list[GovernedEntry]] = []
+        self._entries = list(entries)
         self._fail_on_add = fail_on_add
 
     def load(self, kind: VocabularyKind) -> list[GovernedEntry]:
-        return []
+        return list(self._entries)
 
     def mark_used(self, ids, when) -> None:  # pragma: no cover - unused here
         raise NotImplementedError
 
     def add(self, entry: VocabularyEntry, when: datetime) -> None:
-        if self._fail_on_add:
-            raise OSError("disk full")
+        if self._fail_on_add is not None:
+            raise self._fail_on_add
         self.added.append((entry, when))
 
-    def replace_entries(self, kind, kept) -> None:  # pragma: no cover - unused here
-        raise NotImplementedError
+    def replace_entries(self, kind, kept) -> None:
+        self._entries = list(kept)
+
+    def mutate(self, kind, mutator) -> None:
+        changed = mutator(self.load(kind))
+        if changed is None:
+            return
+        self._entries = list(changed)
+        self.mutations.append(list(changed))
 
 
 def _result(command_text: str) -> ReconciliationResult:
@@ -186,7 +195,7 @@ def test_kneeboard_path_snap_none_proposes_nothing() -> None:
 
 
 def test_repository_failure_is_swallowed() -> None:
-    repo = FakeRepository(fail_on_add=True)
+    repo = FakeRepository(fail_on_add=OSError("disk full"))
     snap = _abstained(("Texaco request rejoin", 75.0))
 
     # Must not raise — learning is best-effort and never breaks dispatch.
@@ -195,6 +204,24 @@ def test_repository_failure_is_swallowed() -> None:
     )
 
     assert proposal is None  # the failed apply degrades to "no proposal", logged
+
+
+def test_persistence_failure_is_swallowed_and_named(caplog) -> None:
+    # A typed persistence failure (the repository could not write) must be swallowed
+    # like any other learning failure, but the warning must name persistence explicitly
+    # so the operator knows the write was lost, not the derivation.
+    from vaivox.domain.vocabulary.model import VocabularyPersistenceError
+
+    repo = FakeRepository(fail_on_add=VocabularyPersistenceError("Failed to write 'x.jsonl'"))
+    snap = _abstained(("Texaco request rejoin", 75.0))
+
+    with caplog.at_level("WARNING"):
+        proposal = _learner(repo, ApplyPolicy.AUTO_APPLY).execute(
+            _result("texaco rejon"), snap, MatchOutcome(matched=False)
+        )
+
+    assert proposal is None
+    assert any("persist" in record.message for record in caplog.records)
 
 
 # -- governance: LEARNED growth is bounded on the auto-apply path ---------------------
@@ -212,9 +239,15 @@ def test_auto_apply_governs_learned_growth(tmp_path) -> None:
         learned_policy=EvictionPolicy(max_entries=2, grace_window=None),
     )
 
-    for index, term in enumerate(["Alpha Command", "Bravo Command", "Charlie Command"]):
+    # Each spoken alias must itself resemble its target term (the cleaned-alias score
+    # gate), so use close misspellings rather than arbitrary utterances.
+    for alias, term in [
+        ("alpha comand", "Alpha Command"),
+        ("bravo comand", "Bravo Command"),
+        ("charlie comand", "Charlie Command"),
+    ]:
         learner.execute(
-            _result(f"utterance {index}"),
+            _result(alias),
             _abstained((term, 80.0)),
             MatchOutcome(matched=False),
         )
@@ -225,3 +258,69 @@ def test_auto_apply_governs_learned_growth(tmp_path) -> None:
         if governed.entry.origin is VocabularyOrigin.LEARNED
     ]
     assert len(learned) == 2  # the cap held: the LRU overflow entry was evicted
+
+
+# -- cross-entry alias dedup: one spoken alias never maps to two terms ----------------
+
+
+def _governed_mapping(entry_id, term, aliases, origin):
+    from vaivox.domain.vocabulary.model import UsageStats
+
+    return GovernedEntry(
+        entry=VocabularyEntry(
+            id=entry_id,
+            kind=VocabularyKind.WORD_MAPPING,
+            term=term,
+            aliases=aliases,
+            origin=origin,
+        ),
+        usage=UsageStats(last_used=_NOW),
+    )
+
+
+def test_alias_already_on_another_learned_entry_is_dropped_with_warning(caplog) -> None:
+    from vaivox.domain.vocabulary.model import VocabularyOrigin
+
+    # "texaco rejon" already maps to "Texaco request fuel" on another LEARNED entry; the
+    # new proposal toward "Texaco request rejoin" would make one alias map to two terms.
+    other = _governed_mapping(
+        "learned-texaco-request-fuel",
+        "Texaco request fuel",
+        ("texaco rejon",),
+        VocabularyOrigin.LEARNED,
+    )
+    repo = FakeRepository(entries=[other])
+    snap = _abstained(("Texaco request rejoin", 75.0))
+
+    with caplog.at_level("WARNING"):
+        proposal = _learner(repo, ApplyPolicy.AUTO_APPLY).execute(
+            _result("texaco rejon"), snap, MatchOutcome(matched=False)
+        )
+
+    assert proposal is None
+    assert repo.added == []  # nothing written
+    assert any("already exists" in record.message for record in caplog.records)
+
+
+def test_alias_already_on_a_default_entry_is_dropped_with_warning(caplog) -> None:
+    from vaivox.domain.vocabulary.model import VocabularyOrigin
+
+    # The same discipline against a curated entry — including whitespace variants: the
+    # curated alias has a double internal space, the proposal a single one (shared key).
+    curated = _governed_mapping(
+        "texaco-request-fuel",
+        "Texaco request fuel",
+        ("texaco  rejon",),
+        VocabularyOrigin.DEFAULT,
+    )
+    repo = FakeRepository(entries=[curated])
+    snap = _abstained(("Texaco request rejoin", 75.0))
+
+    with caplog.at_level("WARNING"):
+        proposal = _learner(repo, ApplyPolicy.AUTO_APPLY).execute(
+            _result("texaco rejon"), snap, MatchOutcome(matched=False)
+        )
+
+    assert proposal is None
+    assert repo.added == []
+    assert any("already exists" in record.message for record in caplog.records)

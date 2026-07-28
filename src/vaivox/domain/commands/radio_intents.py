@@ -19,8 +19,16 @@ from vaivox.domain.commands.model import (
     VaicomF10Action,
 )
 
-_PUNCTUATION = re.compile(r"[^\w\s]", flags=re.UNICODE)
+# ``\w`` keeps the underscore, but STT never produces one, so an underscored menu
+# label like ``FARP_ALPHA`` must tokenize as separate words to gain semantics and
+# entity tokens — treat ``_`` as a separator (mirrors the resolver tokenizer).
+_PUNCTUATION = re.compile(r"[^\w\s]|_", flags=re.UNICODE)
 _RANGE_AGENCIES = {RadioAgency.RANGE, RadioAgency.NATCF_SALLY, RadioAgency.NATCF_LEE}
+_APPROACH_LABEL_TOKENS = re.compile(r"\b(?:approach|recovery|ils|tacan|gca|par)\b")
+_CLIMB_PATH_CONTEXT = re.compile(r"\b(?:climb|altitude|level)\b")
+_DIGIT_WORDS = frozenset(
+    {"zero", "one", "two", "three", "four", "five", "six", "seven", "eight", "nine", "niner"}
+)
 _ENTITY_STOP_WORDS = {
     "action",
     "ai",
@@ -102,7 +110,16 @@ def classify_live_surface(label: str, menu_path: Sequence[str]) -> CommandSemant
         intent = CommandIntent.RUNWAY_CROSSING
     elif "takeoff" in normalized_label or "take off" in normalized_label:
         intent = CommandIntent.TAKEOFF
-    elif "climb" in normalized_label or re.fullmatch(r"(?:fl)?\d{3,5}", normalized_label):
+    elif (
+        "climb" in normalized_label
+        or re.fullmatch(r"fl\d{3,5}", normalized_label)
+        or (
+            # A bare 3-5 digit leaf is only a climb altitude when the menu path says
+            # so — a squawk readback leaf like "2001" must not classify as CLIMB.
+            re.fullmatch(r"\d{3,5}", normalized_label)
+            and _CLIMB_PATH_CONTEXT.search(normalized_path) is not None
+        )
+    ):
         intent = CommandIntent.CLIMB
     elif "runway in sight" in normalized_label:
         intent = CommandIntent.RUNWAY_VISUAL
@@ -160,10 +177,9 @@ def classify_live_surface(label: str, menu_path: Sequence[str]) -> CommandSemant
         intent = CommandIntent.IFR_STATUS
     elif "rtb" in normalized_label:
         intent = CommandIntent.RTB
-    elif any(
-        token in normalized_label
-        for token in ("approach", "recovery", "ils", "tacan", "gca", "par")
-    ):
+    elif _APPROACH_LABEL_TOKENS.search(normalized_label) is not None:
+        # Word-boundary matching: "par" must not fire on "parking"/"depart" and "ils"
+        # must not fire on "details" — a "Request Parking" leaf is not an approach.
         intent = CommandIntent.APPROACH_RECOVERY
     elif agency in _RANGE_AGENCIES and "check in" in normalized_path:
         intent = CommandIntent.RANGE_ENTRY
@@ -184,8 +200,10 @@ def parse_radio_intent(text: str) -> RadioIntentMatch | None:
         (CommandIntent.REPEAT, r"\b(?:say again|repeat(?: last transmission)?)\b", "say again"),
         (CommandIntent.SQUAWK, r"\bsquawk\s+\d", "squawk <code>"),
         (
+            # "request clearance to cross ..." is a runway crossing, never an IFR
+            # route request — the lookahead lets RUNWAY_CROSSING claim it below.
             CommandIntent.CLEARANCE_ROUTE,
-            r"\b(?:clearance on request|request clearance)\b",
+            r"\b(?:clearance on request|request clearance(?!\s+to\s+cross))\b",
             "clearance on request <route>",
         ),
         (
@@ -195,7 +213,7 @@ def parse_radio_intent(text: str) -> RadioIntentMatch | None:
         ),
         (
             CommandIntent.TAXI_PARKING,
-            r"\b(?:request(?:ing)? )?taxi(?: to)? (?:park|parking)\b",
+            r"\b(?:request(?:ing)? )?taxi(?: back)?(?: to)?(?: the)? (?:park|parking)\b",
             "request taxi to parking",
         ),
         (
@@ -204,10 +222,12 @@ def parse_radio_intent(text: str) -> RadioIntentMatch | None:
             "request clearance to cross <runway>",
         ),
         (
+            # Takeoff requires actual takeoff/departure vocabulary: bare sequencing
+            # phraseology ("number one", "in sequence") also describes a landing
+            # sequence and must never fire a takeoff request.
             CommandIntent.TAKEOFF,
             r"\b(?:request(?:ing)? (?:takeoff|take off)(?: clearance)?|"
-            r"ready for (?:takeoff|take off|departure)|ready at the hold|"
-            r"number one|in sequence)\b",
+            r"ready for (?:takeoff|take off|departure)|ready at the hold)\b",
             "ready for takeoff",
         ),
         (
@@ -239,7 +259,13 @@ def parse_radio_intent(text: str) -> RadioIntentMatch | None:
             "missed approach",
         ),
         (CommandIntent.WINDS, r"\b(?:say winds|wind check)\b", "say winds"),
-        (CommandIntent.FLASH, r"\b(?:flash|ident)\b", "flash"),
+        (
+            # "flash"/"ident" fire only with transponder context or as the final
+            # (anchored) word of the call — never mid-sentence ("flash the lights").
+            CommandIntent.FLASH,
+            r"\b(?:squawk|transponder) (?:flash|ident)\b|\b(?:flash|ident)$",
+            "flash",
+        ),
         (
             CommandIntent.LANDING_OPTION,
             r"\b(?:full stop|touch and go|low approach|the option|request option)\b",
@@ -270,8 +296,11 @@ def parse_radio_intent(text: str) -> RadioIntentMatch | None:
         ),
         (CommandIntent.RTB, r"\brtb\b", "RTB <route>"),
         (
+            # Bare "departing"/"exiting" is ordinary position phraseology ("departing
+            # JUNNO"); a check-out needs explicit exit wording.
             CommandIntent.CHECK_OUT,
-            r"\b(?:checking out|check out|departing|exiting)\b",
+            r"\b(?:checking out|check out|"
+            r"(?:departing|exiting) (?:the )?(?:area|field|pattern|zone|airspace|range))\b",
             "checking out",
         ),
         (
@@ -303,11 +332,17 @@ def parse_radio_intent(text: str) -> RadioIntentMatch | None:
 def semantic_candidates(
     match: RadioIntentMatch, surfaces: Iterable[CommandSurface]
 ) -> tuple[CommandSurface, ...]:
-    """Return the unique best semantic surface or tied candidates for abstention."""
+    """Return the unique best *available* semantic surface or tied candidates.
+
+    Only available surfaces qualify: an unavailable F10 action can never dispatch, so
+    it must not terminate resolution here — the resolver falls through to its later
+    phases, which carry the fail-closed availability discipline (ADR-0012).
+    """
     candidates = [
         surface
         for surface in surfaces
         if isinstance(surface.dispatch_target, VaicomF10Action)
+        and surface.available
         and surface.semantics is not None
         and surface.semantics.intent is match.intent
         and (
@@ -318,9 +353,6 @@ def semantic_candidates(
     ]
     if not candidates:
         return ()
-    available = [surface for surface in candidates if surface.available]
-    if available:
-        candidates = available
     if len(candidates) == 1:
         return tuple(candidates)
 
@@ -335,7 +367,12 @@ def semantic_candidates(
 
 
 def agency_from_text(text: str) -> RadioAgency | None:
-    """Extract a controller named at the start of a normalized radio call."""
+    """Extract a controller named at the start of a normalized radio call.
+
+    An agency alias immediately followed by a digit token ("Sally 51 ...") is the
+    speaker's own flight callsign, not the controller being addressed, and never
+    matches.
+    """
     normalized = normalize(text)
     if normalized.startswith("nellis "):
         normalized = normalized[7:]
@@ -351,7 +388,15 @@ def agency_from_text(text: str) -> RadioAgency | None:
         (RadioAgency.APPROACH, ("approach",)),
     )
     for agency, aliases in checks:
-        if any(normalized == alias or normalized.startswith(f"{alias} ") for alias in aliases):
+        for alias in aliases:
+            if normalized == alias:
+                return agency
+            prefix = f"{alias} "
+            if not normalized.startswith(prefix):
+                continue
+            following = normalized[len(prefix) :].split(maxsplit=1)[0]
+            if following.isdigit() or following in _DIGIT_WORDS:
+                continue
             return agency
     return None
 
@@ -388,7 +433,7 @@ def _entity_tokens(text: str) -> frozenset[str]:
 def _surface_entity_tokens(surface: CommandSurface) -> frozenset[str]:
     target = surface.dispatch_target
     assert isinstance(target, VaicomF10Action)
-    return _entity_tokens(" ".join((*target.menu_path, surface.label)))
+    return _entity_tokens(" ".join((*(target.menu_path or ()), surface.label)))
 
 
 __all__ = [
