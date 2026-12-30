@@ -8,6 +8,11 @@ concurrency:
   group: ci-${{ github.ref }}
   cancel-in-progress: true
 
+# Always use uv's own CPython: the runner's system Python ships without tkinter, which
+# the commands-window tests need (collection fails without it).
+env:
+  UV_PYTHON_PREFERENCE: only-managed
+
 jobs:
   quality-gates:
     name: Lint, type-check, test, architecture
@@ -85,4 +90,14 @@ jobs:
           --format requirements-txt --output-file requirements-audit.txt
 
       - name: Audit Python packages
-        run: uvx pip-audit -r requirements-audit.txt
+        # --disable-pip audits the lock as exported: pip would reject the pillow override
+        # (pyproject.toml, [tool.uv]).
+        # Reviewed exceptions — re-check them at each release (docs/RELEASE.md):
+        # - CVE-2026-137940 (pillow): no fix released; needs ImageMath, which VAIVOX never uses.
+        # - PYSEC-2026-3447, GHSA-xmj3-9gf7-h52w (setuptools): build-time only (PyInstaller),
+        #   held below 82 by the locked torch; affect sdist building and legacy egg installs.
+        run: >
+          uvx pip-audit --disable-pip -r requirements-audit.txt
+          --ignore-vuln CVE-2026-137940
+          --ignore-vuln PYSEC-2026-3447
+          --ignore-vuln GHSA-xmj3-9gf7-h52w

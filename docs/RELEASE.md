@@ -51,10 +51,13 @@ Before publishing, run dependency audits:
 
 ```powershell
 uv export --locked --no-emit-project --extra app --extra mcp --group dev --group build --format requirements-txt --output-file requirements-audit.txt
-uvx pip-audit -r requirements-audit.txt
+uvx pip-audit --disable-pip -r requirements-audit.txt --ignore-vuln CVE-2026-137940 --ignore-vuln PYSEC-2026-3447 --ignore-vuln GHSA-xmj3-9gf7-h52w
 dotnet list plugin/VaivoxVAPlugin/VaivoxVAPlugin.csproj package --vulnerable --include-transitive
 dotnet list plugin/VaivoxPluginInstaller/VaivoxPluginInstaller.csproj package --vulnerable --include-transitive
 ```
+
+The ignored advisories are justified in `.github/workflows/ci.yml`; keep both lists in sync and
+drop an exception as soon as a fixed version can be locked.
 
 Manual release checks that require the real user stack:
 

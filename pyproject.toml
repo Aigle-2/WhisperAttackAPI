@@ -18,7 +18,7 @@ build-backend = "hatchling.build"
 # ---------------------------------------------------------------------------
 [project]
 name = "vaivox"
-version = "0.10.0"
+version = "0.10.1"
 description = "Turns push-to-talk speech into DCS radio commands via VoiceAttack 2 + VAICOM Community."
 readme = "README.md"
 # Single supported Python: 3.12. Managed and pinned by uv (.python-version + uv.lock).
@@ -49,13 +49,13 @@ dependencies = [
 # The desktop app runtime (GUI, audio capture, hotkeys, tray) — the former
 # requirements-api.txt. Install with `uv sync --extra app`.
 app = [
-    "ttkbootstrap",
+    "ttkbootstrap>=1.20.4,<2",  # 2.x reworks the themes; migrate deliberately
     "keyboard",
     "pyperclip",
     "sounddevice",
     "soundfile",
     "pystray",
-    "pillow",
+    "pillow>=13",  # security floor; see [tool.uv] override-dependencies
     "pid",
     "darkdetect",
 ]
@@ -72,7 +72,7 @@ full = [
 # query use cases. Install with `uv sync --extra mcp`. Imported lazily (see
 # infrastructure/api/mcp_server.py) so the default gate sync stays dependency-light.
 mcp = [
-    "mcp>=1.0",
+    "mcp>=1.30,<2",
 ]
 
 [project.scripts]
@@ -113,6 +113,9 @@ environments = [
     "sys_platform == 'win32'",
     "sys_platform == 'linux'",
 ]
+# ttkbootstrap 1.x caps pillow at <13, but the Pillow security fixes only ship in 13.0.
+# The real windows + tray were checked with this pair. Drop it when moving to ttkbootstrap 2.
+override-dependencies = ["pillow>=13"]
 
 # ---------------------------------------------------------------------------
 # Ruff — lint + format (ADR-0007). Google-convention docstrings via the `D` rules.
