@@ -268,7 +268,9 @@ but never anything that does I/O (sockets, files, mic, network, UI).
     Translations are only extra wordings for `shortlist`; the model still picks, and VAIVOX
     dispatches, the English command. `domain/commands/languages.py` rewrites each language's
     number and negation words to digits and `not` before the guards; adding a language means
-    adding an entry there. Aircraft-tagged commands wait until that aircraft is reported. Only
+    adding an entry there. With `elevenlabs_model=scribe_v3`, the same languages are sent to speech
+    recognition; v2 stays the default until `tools/compare_speech_to_text.py` shows v3 is better
+    on real voices. Aircraft-tagged commands wait until that aircraft is reported. Only
     French is measured (`tools/evaluate_language_model.py --language fr`).
   - **Aircraft-specific commands** (ADR-0015) ✅: `domain/commands/aircraft_commands.py` holds
     the policy, applied by the resolver, the snapper and the model shortlist. When the aircraft

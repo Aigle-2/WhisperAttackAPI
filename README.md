@@ -161,7 +161,7 @@ The default values should cover most cases but can be changed:
   - Supported values: `custom`, `phonetic_alphabet`, `fuzzy_words`, `word_mapping_replacements`, `word_mapping_aliases`, `dcs_default`, `vaicom`, `mission_f10`
 - `stt_keyterms_extra` - Optional comma-separated extra provider keyterms. Prefer structured vocabulary for domain terms.
 - `elevenlabs_api_key_env` - Environment variable containing the ElevenLabs API key. Defaults to `ELEVENLABS_API_KEY`.
-- `elevenlabs_model` - ElevenLabs model ID, `scribe_v2` by default.
+- `elevenlabs_model` - ElevenLabs model ID, `scribe_v2` by default. `scribe_v3` is also told the [other languages](#other-languages) you selected.
 - `elevenlabs_no_verbatim` - Removes filler words and false starts when supported. Defaults to `true`.
 - `elevenlabs_tag_audio_events` - Enables or disables audio event tags. Defaults to `false`.
 - `elevenlabs_timestamps_granularity` - Timestamp granularity. Defaults to `none` because VoiceAttack only needs text.
@@ -246,7 +246,13 @@ it, let the translation finish, then switch back.
 
 - Only French has been measured so far. Reports on the other languages are welcome.
 - Calls to the mission's F10 menu (tower, ground, clearance) must stay in English.
-- If your words are transcribed as English ones, try an empty `stt_language=` in `settings.cfg`.
+- With ElevenLabs, `elevenlabs_model=scribe_v3` also tells speech recognition which languages you
+  mix, while `scribe_v2` only knows about `stt_language`. To hear which one understands you
+  better, read 12 sentences aloud (about $0.03):
+
+  ```console
+  uv run --extra app python tools/compare_speech_to_text.py
+  ```
 
 ### Commands of your aircraft
 
@@ -375,43 +381,11 @@ Deepgram uses prerecorded transcription with `nova-3` by default. VAIVOX sends a
 
 ### ElevenLabs cost estimate
 
-Pricing can change, so check the official [ElevenLabs API pricing page](https://elevenlabs.io/pricing/api) before publishing guidance to users. The [ElevenLabs Speech-to-Text docs](https://elevenlabs.io/docs/overview/capabilities/speech-to-text) describe Scribe v2, language support, and keyterm prompting. The estimate below was checked on 2026-06-18.
+Checked on 2026-12-30. Prices change, so see the [ElevenLabs API pricing page](https://elevenlabs.io/pricing/api).
 
-VAIVOX currently uses `scribe_v2` in batch Speech-to-Text mode, not `Scribe v2 Realtime`. The default configuration sends DCS/VAICOM keyterms, so the estimate includes keyterm prompting.
-
-Assumptions:
-
-- Scribe v1/v2 Speech-to-Text: `$0.22` per transcribed audio hour.
-- Keyterm prompting: `+$0.05` per transcribed audio hour.
-- Entity detection is not used.
-- Realtime transcription is not used.
-- Estimated total: `$0.27` per transcribed audio hour, before taxes.
-
-With `$5`:
-
-```console
-$5 / $0.27 = 18.5 hours of transcribed audio
-```
-
-This is not the same as 18.5 hours of gameplay. VAIVOX only sends audio while push-to-talk is recording.
-
-| Usage style | Transcribed audio per gameplay hour | Estimated cost per gameplay hour | $5 covers about |
-| --- | ---: | ---: | ---: |
-| Light radio use | 30 seconds | $0.00225 | 2200 gameplay hours |
-| Normal VAICOM use | 2 minutes | $0.009 | 555 gameplay hours |
-| Intensive radio use | 5 minutes | $0.0225 | 222 gameplay hours |
-| Very chatty / dictation | 15 minutes | $0.0675 | 74 gameplay hours |
-| Push-to-talk nearly always held | 60 minutes | $0.27 | 18.5 gameplay hours |
-
-A typical 3-second command costs roughly:
-
-```console
-$0.27 / 3600 * 3 = $0.000225
-```
-
-So `$5` covers about `22,000` short 3-second commands under the straight audio-duration estimate.
-
-Important caveat: ElevenLabs documents Speech-to-Text as billed per audio minute, but the public pricing page does not clearly state whether many very short API requests are rounded up individually. If each short push-to-talk clip were rounded up to one full minute, `$5` would cover about `1,111` commands instead. The safest validation is to send a small number of test commands, then check usage in the ElevenLabs developer dashboard.
+- Scribe v2 and v3 cost the same: `$0.20` per hour of audio, plus `$0.05` with keyterms, before taxes.
+- With more than 100 keyterms, ElevenLabs bills each request as [at least 20 seconds](https://elevenlabs.io/docs/api-reference/speech-to-text/convert). VAIVOX sends up to 900, so a short command costs about `$0.0014`, and `$5` covers about 3,600 commands.
+- To pay less, set `elevenlabs_max_keyterms=100` in `settings.cfg`. A 3-second command then costs about `$0.0002`, but fewer DCS names are favored, so more of them may be misheard.
 
 ### Building the executable (maintainers only)
 

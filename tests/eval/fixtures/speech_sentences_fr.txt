@@ -1,0 +1,14 @@
+# Sentences to read aloud for tools/compare_speech_to_text.py: English commands mixed with
+# French, and a few in one language only to check that nothing got worse.
+Switch waypoint quatre
+Enlève les wheelchocks
+Place les chocks s'il te plaît
+Connecte le ground power
+Branche l'air à droite
+Radar en standby
+Va au waypoint 7
+Retire l'échelle
+Verrouille la cible
+Texaco, request rejoin
+Nellis Ground, Lion 5, request taxi
+Set TACAN channel 3 1 X-ray

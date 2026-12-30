@@ -2,6 +2,9 @@
 
 from __future__ import annotations
 
+import io
+import re
+
 import pytest
 
 from vaivox.application.ports import SpeechToTextError
@@ -118,3 +121,36 @@ def test_extract_text_without_any_transcript_field_raises_typed_error(tmp_path) 
 
     with pytest.raises(SpeechToTextError):
         backend._extract_text({"unexpected": "shape"})
+
+
+_FRENCH_ON = "llm_enabled=true\nllm_translation_enabled=true\nllm_languages=fr,de\n"
+
+
+@pytest.mark.parametrize(
+    ("settings", "expected"),
+    [
+        (_FRENCH_ON + "elevenlabs_model=scribe_v3\n", ["fr", "de"]),
+        (_FRENCH_ON + "elevenlabs_model=scribe_v3\nstt_language=fr\n", ["en", "de"]),
+        ("elevenlabs_model=scribe_v3\n", []),
+        # Scribe v2 rejects the whole request when it carries the parameter.
+        (_FRENCH_ON + "elevenlabs_model=scribe_v2\n", []),
+    ],
+)
+def test_scribe_v3_is_told_every_language_the_pilot_speaks(
+    tmp_path, monkeypatch, settings: str, expected: list[str]
+) -> None:
+    sent: list[bytes] = []
+
+    def fake_urlopen(http_request, timeout):
+        sent.append(http_request.data)
+        return io.BytesIO(b'{"text": "ok"}')
+
+    monkeypatch.setattr("vaivox.infrastructure.stt.elevenlabs.request.urlopen", fake_urlopen)
+    config = make_config(tmp_path, settings)
+    audio = tmp_path / "clip.wav"
+    audio.write_bytes(b"RIFF")
+
+    ElevenLabsBackend(config, SttKeyterms(config, EmptyVocabulary())).transcribe(str(audio))
+
+    codes = re.findall(rb'name="secondary_language_codes"\r\n\r\n(\w+)', sent[0])
+    assert [code.decode() for code in codes] == expected

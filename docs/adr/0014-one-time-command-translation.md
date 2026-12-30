@@ -45,6 +45,10 @@ uses the translations only to build the shortlist.
   not good enough for French.
 - Only French has been measured, on sentences written for the test. The other languages use the
   same code and need native speakers to confirm their words.
+- Speech recognition must hear the mix first. ElevenLabs Scribe v2 takes a single language. Scribe
+  v3 also takes a list of others, so VAIVOX sends it the selected ones. Scribe v2 stays the
+  default: on 12 sentences read by a synthetic French voice, v3 was no better (7 exact against 8)
+  and equally fast. `tools/compare_speech_to_text.py` repeats this on a real voice.
 - Every command name is sent to the provider once per language.
 - Bracketed patterns are not translated. They are found through the number they carry.
 - Radio calls to the mission F10 menu stay in English: they never reach the model.

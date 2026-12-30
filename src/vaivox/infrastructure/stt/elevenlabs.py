@@ -10,6 +10,7 @@ from urllib import error, parse, request
 
 from vaivox.application.ports import SpeechToTextError
 from vaivox.domain.reconciliation.model import Transcription
+from vaivox.infrastructure.llm.language_settings import active_languages
 from vaivox.infrastructure.stt.http_utils import build_multipart_body
 
 if TYPE_CHECKING:
@@ -93,6 +94,7 @@ class ElevenLabsBackend:
         ]
         if self.temperature:
             fields.append(("temperature", self.temperature))
+        fields.extend(("secondary_language_codes", code) for code in self._other_languages())
         for keyterm in self._budgeted_keyterms():
             fields.append(("keyterms", keyterm))
 
@@ -154,6 +156,20 @@ class ElevenLabsBackend:
             return ""
 
         raise SpeechToTextError("ElevenLabs response did not contain transcript text.")
+
+    def _other_languages(self) -> list[str]:
+        """Return the languages the pilot may mix with ``stt_language`` (ADR-0014).
+
+        Read per request, so a change in the Settings window applies at once. Scribe v2
+        answers any request that carries them with an error.
+        """
+        if not self.model.startswith("scribe_v3"):
+            return []
+        codes = [language.code for language in active_languages(self.config)]
+        if not codes:
+            return []
+        # Commands are in English, so a pilot whose main language is another one mixes it in.
+        return [code for code in ("en", *codes) if code != self.language]
 
     def _budgeted_keyterms(self) -> list[str]:
         """Return keyterms for this request, including any live mission overlay."""
