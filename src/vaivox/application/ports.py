@@ -188,6 +188,56 @@ class PhraseMatcher(Protocol):
         """Score ``text`` against the phrase index and decide snap / abstain / raw."""
 
 
+class LanguageModelError(Exception):
+    """Raised when a language model is misconfigured, unreachable, or gives no usable answer.
+
+    Adapters raise this (never a provider-specific exception). The message is shown to the
+    user and must never contain a key.
+    """
+
+
+@runtime_checkable
+class LanguageModel(Protocol):
+    """Driven port: a language model, from any provider (ADR-0013)."""
+
+    @property
+    def name(self) -> str:
+        """The provider and model, for status lines and telemetry."""
+
+    def choose(self, system: str, user: str, choices: Sequence[str]) -> str:
+        """Return the element of ``choices`` the model picked.
+
+        Raises:
+            LanguageModelError: On any failure, including an answer outside ``choices``.
+        """
+
+    def generate(
+        self, system: str, user: str, schema: Mapping[str, object], timeout: float
+    ) -> Mapping[str, object]:
+        """Return a JSON object following ``schema``, waiting up to ``timeout`` seconds.
+
+        The caller checks the content: not every provider enforces the schema.
+
+        Raises:
+            LanguageModelError: On any failure, including a reply that is not a JSON object.
+        """
+
+
+@runtime_checkable
+class CommandTranslationStore(Protocol):
+    """Driven port: command translations, per language code (ADR-0014)."""
+
+    def load(self, code: str) -> Mapping[str, tuple[str, ...]]:
+        """Return the translations of each known command; empty when there are none."""
+
+    def add(self, code: str, translations: Mapping[str, tuple[str, ...]]) -> None:
+        """Merge and save ``translations``.
+
+        Raises:
+            VocabularyPersistenceError: If they cannot be saved.
+        """
+
+
 class StatusLevel(Enum):
     """Semantic severity of a user-facing status line.
 

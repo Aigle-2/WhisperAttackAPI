@@ -14,6 +14,8 @@ import pytest
 
 from vaivox.application.ports import StatusLevel
 from vaivox.domain.reconciliation.snapper import DEFAULT_HIGH, DEFAULT_LOW
+from vaivox.infrastructure.llm.factory import ModelSettings
+from vaivox.infrastructure.llm.language_settings import LanguageSettings
 from vaivox.infrastructure.ui.app import VaivoxApp, validate_snap_high
 
 
@@ -89,7 +91,7 @@ def test_save_settings_refuses_a_revert_guaranteed_score_without_persisting():
     app.writer = FakeWriter()
     app.config = FakeConfigStore()
 
-    saved = VaivoxApp.save_settings(app, 55.0, False)
+    saved = VaivoxApp.save_settings(app, 55.0, False, ModelSettings(), LanguageSettings())
 
     assert saved is False
     assert app.config.saved == []  # nothing persisted, nothing to revert
@@ -131,3 +133,30 @@ def test_close_reentry_after_a_partial_failure_does_not_retry_teardown():
 
     assert app.icon.stop_calls == 1
     assert app.window.destroy_calls == 0  # first call died before destroy; no retry
+
+
+def test_save_settings_persists_the_ai_fallback_choice():
+    app = _bare_app()
+    app.writer = FakeWriter()
+    app.config = FakeConfigStore()
+    app.phrase_snapper = type("Snapper", (), {"rebuild_current": lambda self: True})()
+    app._set_status = lambda status: None
+    translations = []
+    app._start_translating_commands = lambda: translations.append(True)
+
+    assert VaivoxApp.save_settings(
+        app,
+        88.0,
+        False,
+        ModelSettings(enabled=True, provider="mistral", model="some-model"),
+        LanguageSettings(enabled=True, codes=("fr", "de")),
+    )
+
+    saved = app.config.saved[0]
+    assert saved["llm_enabled"] == "true"
+    assert saved["llm_provider"] == "mistral"
+    assert saved["llm_model"] == "some-model"
+    assert saved["llm_translation_enabled"] == "true"
+    assert saved["llm_languages"] == "fr,de"
+    assert translations == [True]
+    assert "AI fallback on (mistral)" in app.writer.lines[-1][0]

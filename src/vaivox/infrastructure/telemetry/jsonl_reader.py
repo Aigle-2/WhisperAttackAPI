@@ -26,6 +26,7 @@ from pathlib import Path
 from vaivox.domain.commands.model import DispatchOutcome
 from vaivox.domain.telemetry.model import (
     CommandResolutionSummary,
+    InterpretationSummary,
     MatchOutcome,
     ReconciliationOutcome,
     SnapSummary,
@@ -130,6 +131,7 @@ def _outcome_from_line(line: str) -> ReconciliationOutcome | None:
         snap=_snap_from_record(record.get("snap")),
         resolution=_resolution_from_record(record.get("resolution")),
         dispatch=_dispatch_from_record(record.get("dispatch")),
+        interpretation=_interpretation_from_record(record.get("interpretation")),
     )
 
 
@@ -203,6 +205,26 @@ def _dispatch_from_record(record: object) -> DispatchOutcome | None:
         accepted=accepted,
         resolved_target=_optional_str(record.get("resolved_target")),
         detail=_optional_str(record.get("detail")),
+    )
+
+
+def _interpretation_from_record(record: object) -> InterpretationSummary | None:
+    """Reconstruct the nested language-model summary, if present."""
+    if not isinstance(record, dict):
+        return None
+    model = record.get("model")
+    decision = record.get("decision")
+    if not isinstance(model, str) or not isinstance(decision, str):
+        return None
+    candidates = record.get("candidates")
+    duration_ms = record.get("duration_ms")
+    return InterpretationSummary(
+        model=model,
+        decision=decision,
+        command=_optional_str(record.get("command")),
+        candidates=candidates if isinstance(candidates, int) else 0,
+        duration_ms=duration_ms if isinstance(duration_ms, int) else 0,
+        error=_optional_str(record.get("error")),
     )
 
 

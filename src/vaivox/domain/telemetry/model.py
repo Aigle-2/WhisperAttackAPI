@@ -94,6 +94,29 @@ class CommandResolutionSummary:
 
 
 @dataclass(frozen=True)
+class InterpretationSummary:
+    """One consultation of the language-model fallback (ADR-0013).
+
+    Attributes:
+        model: The provider and model that was asked.
+        decision: ``"chosen"``, ``"none"`` (no clear command), ``"rejected"`` (its choice
+            failed the number/negation check), ``"superseded"`` (the pilot spoke again
+            before the answer), or ``"error"``.
+        command: The command it chose, including when that choice was rejected.
+        candidates: How many commands it could choose from.
+        duration_ms: How long it took to answer.
+        error: Why it failed, when it did.
+    """
+
+    model: str
+    decision: str
+    command: str | None = None
+    candidates: int = 0
+    duration_ms: int = 0
+    error: str | None = None
+
+
+@dataclass(frozen=True)
 class ReconciliationOutcome:
     """The full provenance of one utterance, from raw transcript to dispatch.
 
@@ -109,6 +132,8 @@ class ReconciliationOutcome:
             not wired (preserving the prior record shape).
         resolution: The typed command-surface resolution, when the resolver was wired.
         dispatch: The typed dispatch adapter outcome, when routing dispatched a target.
+        interpretation: The language-model fallback's part, when it was consulted. A chosen
+            command replaces ``sent_text``, ``match`` and ``dispatch``.
     """
 
     raw_text: str
@@ -120,3 +145,4 @@ class ReconciliationOutcome:
     snap: SnapSummary | None = None
     resolution: CommandResolutionSummary | None = None
     dispatch: DispatchOutcome | None = None
+    interpretation: InterpretationSummary | None = None

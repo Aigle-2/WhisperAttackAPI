@@ -22,6 +22,7 @@ import json
 import logging
 from dataclasses import asdict
 from pathlib import Path
+from threading import Lock
 
 from vaivox.domain.telemetry.model import ReconciliationOutcome
 
@@ -44,6 +45,7 @@ class JsonlTelemetrySink:
     def __init__(self, data_dir: str) -> None:
         """Bind the sink to ``data_dir`` (the path is resolved lazily per record)."""
         self._path = Path(data_dir) / TELEMETRY_FILE
+        self._lock = Lock()  # the language-model step records from its own thread
 
     def record(self, outcome: ReconciliationOutcome) -> None:
         """Append ``outcome`` to the telemetry log, swallowing any write failure.
@@ -59,7 +61,7 @@ class JsonlTelemetrySink:
             return
         try:
             self._path.parent.mkdir(parents=True, exist_ok=True)
-            with open(self._path, "a", encoding="utf-8") as file:
+            with self._lock, open(self._path, "a", encoding="utf-8") as file:
                 file.write(f"{line}\n")
         except OSError as error:
             _LOGGER.warning("Failed to append telemetry to '%s': %s", self._path, error)

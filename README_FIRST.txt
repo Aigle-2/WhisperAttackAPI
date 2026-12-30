@@ -70,6 +70,9 @@ Configuration files
 - fuzzy_word.jsonl: default fuzzy-correction vocabulary.
 - word_mapping.jsonl: default transcription replacement aliases.
 
+The optional AI fallback (off by default) finds the command you meant when VoiceAttack does
+not know the wording. Turn it on in Settings; it works with any provider. See README.md.
+
 Do not paste API keys into settings.cfg. Use "Set STT API Key.cmd" so keys are stored in
 your Windows user environment instead.
 

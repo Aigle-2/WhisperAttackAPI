@@ -24,6 +24,11 @@ from vaivox.domain.reconciliation.snapper import DEFAULT_HIGH, DEFAULT_LOW
 from vaivox.infrastructure.config.identity import VAIVOX
 from vaivox.infrastructure.config.settings import VaivoxConfiguration
 from vaivox.infrastructure.dcs.hook_installer import is_dcs_running
+from vaivox.infrastructure.llm.factory import ModelSettings, read_model_settings
+from vaivox.infrastructure.llm.language_settings import (
+    LanguageSettings,
+    read_language_settings,
+)
 from vaivox.infrastructure.ui.commands_window import VaivoxCommands
 from vaivox.infrastructure.ui.settings import VaivoxSettings
 from vaivox.infrastructure.ui.theme import (
@@ -250,6 +255,7 @@ class VaivoxApp:
         self.phrase_snapper = wired.phrase_snapper
         self.refresh_vocabulary = wired.refresh_vocabulary
         self.refresh_mission_vocabulary = wired.refresh_mission_vocabulary
+        self.translate_commands = wired.translate_commands
         self.get_core_phrases = wired.get_core_phrases
         self.get_core_command_entries = wired.get_core_command_entries
         self.get_mission_phrases = wired.get_mission_phrases
@@ -309,6 +315,17 @@ class VaivoxApp:
             _LOGGER.exception("Background vocabulary refresh failed.")
         finally:
             self._vocabulary_refresh_lock.release()
+        self._start_translating_commands()
+
+    def _start_translating_commands(self) -> None:
+        """Translate new commands off the calling thread; a no-op when there are none."""
+        threading.Thread(daemon=True, target=self._translate_commands).start()
+
+    def _translate_commands(self) -> None:
+        try:
+            self.translate_commands.execute()
+        except Exception:
+            _LOGGER.exception("Translating the commands failed.")
 
     def _install_dcs_hook(self) -> None:
         """Monitor and self-heal the DCS F10 hook off the UI thread (ADR-0012)."""
@@ -380,12 +397,16 @@ class VaivoxApp:
             max_value=3600,
         )
         first = True
+        aircraft: str | None = None
         while not self.exit_event.is_set():
             try:
                 result = self.refresh_mission_vocabulary.execute()
                 if first:
                     first = False
                     self._report_mission_f10_source(result)
+                if self.get_current_aircraft() not in (None, aircraft):
+                    aircraft = self.get_current_aircraft()
+                    self._start_translating_commands()
             except Exception:
                 _LOGGER.exception("Mission F10 vocabulary refresh failed.")
             if self.exit_event.wait(interval):
@@ -573,11 +594,25 @@ class VaivoxApp:
             "snap_high", DEFAULT_HIGH, min_value=0.0, max_value=100.0
         )
         verbose_f10 = self.config.get_bool_setting("mission_f10_verbose_logging", False)
-        VaivoxSettings(self.window, required_score, verbose_f10, self.save_settings)
+        VaivoxSettings(
+            self.window,
+            required_score,
+            verbose_f10,
+            read_model_settings(self.config),
+            read_language_settings(self.config),
+            self.save_settings,
+        )
 
-    def save_settings(self, required_score: float, verbose_f10_logging: bool) -> bool:
-        """Persist and apply the settings modal (snap score + verbose F10 pull logging).
+    def save_settings(
+        self,
+        required_score: float,
+        verbose_f10_logging: bool,
+        model_settings: ModelSettings,
+        language_settings: LanguageSettings,
+    ) -> bool:
+        """Persist and apply the settings modal.
 
+        The AI fallback settings are read on every utterance, so they apply at once.
         The verbose flag is read live by the mission F10 poll, so it takes effect on the
         next poll without a restart; the snap score is hot-applied through the snapper.
         A score that ``resolve_snap_thresholds`` would revert (at or below the abstain
@@ -594,6 +629,13 @@ class VaivoxApp:
                 {
                     "snap_high": value,
                     "mission_f10_verbose_logging": "true" if verbose_f10_logging else "false",
+                    "llm_enabled": "true" if model_settings.enabled else "false",
+                    "llm_provider": model_settings.provider,
+                    "llm_model": model_settings.model,
+                    "llm_base_url": model_settings.base_url,
+                    "llm_api_key_env": model_settings.api_key_env,
+                    "llm_translation_enabled": "true" if language_settings.enabled else "false",
+                    "llm_languages": ",".join(language_settings.codes),
                 }
             )
             applied = self.phrase_snapper.rebuild_current()
@@ -604,10 +646,15 @@ class VaivoxApp:
 
         verbose_state = "on" if verbose_f10_logging else "off"
         pending = "" if applied else " (snap score pending)"
-        status = f"Settings saved: snap score {value}, F10 verbose {verbose_state}{pending}"
+        ai_state = f"on ({model_settings.provider})" if model_settings.enabled else "off"
+        status = (
+            f"Settings saved: snap score {value}, F10 verbose {verbose_state}, "
+            f"AI fallback {ai_state}{pending}"
+        )
         level = StatusLevel.SUCCESS if applied else StatusLevel.WARNING
         self.writer.report(status, level)
         self._set_status(status)
+        self._start_translating_commands()
         return True
 
     def refresh_vocabulary_from_ui(self) -> None:
@@ -632,6 +679,7 @@ class VaivoxApp:
         finally:
             self._vocabulary_refresh_lock.release()
         self.window.after(0, self._finish_vocabulary_refresh, status)
+        self._start_translating_commands()
 
     def _finish_vocabulary_refresh(self, status: str) -> None:
         """Restore the refresh button state after a manual refresh."""

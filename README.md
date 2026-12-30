@@ -33,6 +33,11 @@ In short, SeaTechNerd83 and I combined the two scripts to run voice commands thr
   - Sends "start" / "stop" recording commands through VoiceAttack and reconnects cleanly
     after VoiceAttack restarts.
 
+- **AI fallback (optional, off by default)**
+  - When VoiceAttack does not know what you said, a language model picks the command you most
+    likely meant from your own command list, or none.
+  - Works with any provider: see [AI fallback](#ai-fallback).
+
 - **Advantages:**
   - API-backed STT avoids using GPU resources needed by DCS.
   - Local Whisper can still be used offline when preferred.
@@ -191,6 +196,57 @@ The default values should cover most cases but can be changed:
 - `api_enabled` / `api_host` / `api_port` / `api_token` / `api_actions_enabled` / `api_max_post_bytes` - Optional localhost introspection API (ADR-0010), off by default. Mutating actions additionally require `api_actions_enabled=true`.
 - `telemetry_enabled` - Local-only reconciliation telemetry (ADR-0006). Defaults to `true`.
 - `vocab_auto_learn` - `false` by default (recommended): near-miss learning proposals are only logged for human review (see `GET /near-misses`). When `true`, proposals are written automatically as LEARNED entries — score-gated, merged by term, capped with LRU eviction, and reversible via the gated `POST /vocabulary/forget` action.
+
+- `llm_enabled` / `llm_provider` / `llm_model` / `llm_base_url` / `llm_api_key_env` / `llm_protocol` / `llm_timeout_seconds` / `llm_effort` / `llm_max_candidates` / `llm_extra_body` - The [AI fallback](#ai-fallback), off by default.
+- `llm_translation_enabled` / `llm_languages` - [Other languages](#other-languages), off by default. Codes: `fr`, `de`, `es`, `it`, `pt`, `nl`, `pl`.
+
+### AI fallback
+
+VoiceAttack needs the exact wording of a command. With the AI fallback on, saying "Switch
+waypoint 4" can fire `Go to Flight plan 1 waypoint 4`. VoiceAttack is always asked first, so
+commands that already work are not slowed down. A recovered command takes a second or two more.
+
+To turn it on, set your provider's key with `Set STT API Key.cmd`, restart VAIVOX, then open
+**Settings**, switch on **AI fallback**, and choose the provider and model. The window tells you
+if something is missing.
+
+| Provider | `llm_provider` | Model |
+| --- | --- | --- |
+| Anthropic | `anthropic` | empty for `claude-sonnet-5-6`, the only one measured on a full set of real calls |
+| OpenAI, Gemini, Mistral, Groq, OpenRouter, DeepSeek, xAI, Together, Cortecs | `openai`, `gemini`, `mistral`, `groq`, `openrouter`, `deepseek`, `xai`, `together`, `cortecs` | the name your provider gives it |
+| Ollama, LM Studio (on your computer, no key) | `ollama`, `lmstudio` | the name of the model you loaded |
+| Any other | `custom` | the name your provider gives it; also set `llm_base_url` and `llm_api_key_env` |
+
+With Cortecs, `llm_extra_body={"eu_native": true}` keeps requests on EU-based providers.
+
+`custom` works with any service that offers an OpenAI-compatible or Anthropic-compatible
+address, including gateways.
+
+The choice of model matters: a small one can fire the wrong command. In our test a small local
+model did so 4 times in 38. From the source tree, check yours first (38 billed requests):
+
+```console
+uv run python tools/evaluate_language_model.py --provider mistral --model <name>
+```
+
+The sentence you said and a short list of your command names are sent to the provider. See
+[docs/SECURITY_MODEL.md](docs/SECURITY_MODEL.md#ai-fallback).
+
+### Other languages
+
+With the AI fallback on, you can also give commands in French, German, Spanish, Italian,
+Portuguese, Dutch, or Polish, alone or mixed with English: "Enlève les wheel chocks" and
+"Enlève les cales" both fire `Remove the Wheelchocks`.
+
+In **Settings**, switch on **I also speak another language** and tick yours. VAIVOX then
+translates your command list once, in the background, and keeps the result on your computer. It
+sends about 1,000 commands per language, plus those of your aircraft the first time you fly it.
+With Claude Sonnet, expect roughly $0.25 per language. A cheaper or local model can do it: select
+it, let the translation finish, then switch back.
+
+- Only French has been measured so far. Reports on the other languages are welcome.
+- Calls to the mission's F10 menu (tower, ground, clearance) must stay in English.
+- If your words are transcribed as English ones, try an empty `stt_language=` in `settings.cfg`.
 
 ### API key setup
 

@@ -1,0 +1,57 @@
+# Small hand-picked command list for the language-model fallback eval (ADR-0013): the
+# commands the recorded utterances meant, and the look-alikes that would be wrong.
+# Not a VAICOM export (ADR-0005). One command or pattern per line.
+Place the Wheelchocks
+Remove the Wheelchocks
+Ground Chocks Place
+Ground Chocks Remove
+Ground Air Connect Left
+Ground Air Connect Right
+Ground Air Disconnect
+Ground Air On
+Ground Air Off
+Ground Power Connect
+Ground Power Disconnect
+Ground Power On
+Ground Power Off
+Ground Pitot Check
+Ground Trim Check
+Ground Flaps Check
+Ground Retract Steps
+Ground Remove the Ladder
+AI Crew
+AI Crew Page
+Request Rearming
+Request Refueling
+Request Repair
+Request Taxi Clearance
+Request Taxi to Runway
+Request Startup
+Ready for Takeoff
+Request Takeoff
+TACAN Receive
+TACAN Transmit and Receive
+TACAN Air to Air
+Tune TACAN
+Radar Active
+Radar Standby
+Go Radar Silent
+Radar Unlock
+Lock Target
+Enter Boresight
+Boresight Nose
+Radar Lock Target [1..20]
+Radar Focus Target [1..20]
+Select Channel [1..20]
+Rejoin With Tanker [1..8]
+[Go to; Divert to] [Flight plan 1; Flight plan 2] waypoint [1..9]
+Hold waypoint [1..9]
+Deactivate Waypoint
+Flare Mode Single
+Flare Mode Program
+Chaff Mode Single
+Jammer To Standby
+Jammer To Transmit
+Say Again
+Sure thing
+Return To Base

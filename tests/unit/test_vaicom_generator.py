@@ -65,6 +65,19 @@ def test_generate_phrase_index_keeps_command_phrases_drops_single_words(tmp_path
     assert index == sorted(index, key=str.lower)  # deterministic order
 
 
+def test_the_phrase_index_is_not_capped_by_default(tmp_path):
+    # BUG regression: an alphabetical 2,000-phrase cap dropped every command from about
+    # "Radar" on, so VAIVOX could neither correct nor suggest them.
+    root = _make_vaicom_root(tmp_path)
+    phrases = [f"Waypoint call {number:04d}" for number in range(2500)]
+    (root / "Export" / "keywords.txt").write_text(f"[{';'.join(phrases)}]\n", encoding="utf-8")
+
+    index = generate_phrase_index(root, tmp_path / "saved")
+
+    assert "Waypoint call 2499" in index
+    assert len(generate_phrase_index(root, tmp_path / "saved", max_phrases=100)) == 100
+
+
 def test_generate_phrase_index_keeps_balanced_parameter_slots(tmp_path):
     root = tmp_path / "VAICOMPRO"
     (root / "Export").mkdir(parents=True)

@@ -28,7 +28,6 @@ from vaivox.infrastructure.vocabulary.command_catalog import (
 
 DEFAULT_DCS_SAVED_GAMES = Path.home() / "Saved Games" / "DCS"
 DEFAULT_MAX_KEYTERMS = 850
-DEFAULT_MAX_PHRASES = 2000
 
 # Output file names the app loaders read from the per-user VAIVOX data dir (ADR-0005):
 # vaivox.infrastructure.vocabulary.vaicom_keyterms / .phrase_index.
@@ -1275,9 +1274,13 @@ def collect_command_catalog_entries(
 
 
 def generate_command_catalog(
-    vaicom_root: Path, saved_games: Path, max_phrases: int = DEFAULT_MAX_PHRASES
+    vaicom_root: Path, saved_games: Path, max_phrases: int | None = None
 ) -> list[CommandCatalogEntry]:
-    """Build the sorted command catalog sidecar for the UI command browser."""
+    """Build the sorted command catalog sidecar for the UI command browser.
+
+    Uncapped by default: the list is alphabetical, so any cap silently drops real commands
+    from the end of it (the matcher can never reach them), and nothing downstream limits it.
+    """
     return _dedupe_catalog_entries(
         entry
         for entry in collect_command_catalog_entries(vaicom_root, saved_games)
@@ -1286,7 +1289,7 @@ def generate_command_catalog(
 
 
 def generate_phrase_index(
-    vaicom_root: Path, saved_games: Path, max_phrases: int = DEFAULT_MAX_PHRASES
+    vaicom_root: Path, saved_games: Path, max_phrases: int | None = None
 ) -> list[str]:
     """Build the deduped, sorted phrase index of valid command phrases (ADR-0011)."""
     return [
@@ -1428,7 +1431,7 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--phrase-index-output", type=Path, default=None)
     parser.add_argument("--command-catalog-output", type=Path, default=None)
     parser.add_argument("--max-terms", type=int, default=DEFAULT_MAX_KEYTERMS)
-    parser.add_argument("--max-phrases", type=int, default=DEFAULT_MAX_PHRASES)
+    parser.add_argument("--max-phrases", type=int, default=None)
     return parser.parse_args()
 
 

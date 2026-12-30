@@ -1,0 +1,20 @@
+{"raw_stt": "Enlève les wheel chocks", "expected": ["Remove the Wheelchocks", "Ground Chocks Remove"], "tags": ["written", "mixed"]}
+{"raw_stt": "Place les chocks", "expected": ["Place the Wheelchocks", "Ground Chocks Place"], "tags": ["written", "mixed"]}
+{"raw_stt": "Switch waypoint quatre", "expected": ["Go to Flight plan 1 waypoint 4"], "tags": ["real_operator", "mixed", "number"]}
+{"raw_stt": "Va au waypoint 4", "expected": ["Go to Flight plan 1 waypoint 4"], "tags": ["written", "mixed", "number"]}
+{"raw_stt": "Radar en standby", "expected": ["Radar Standby"], "tags": ["written", "mixed"]}
+{"raw_stt": "Connecte le ground power", "expected": ["Ground Power Connect"], "tags": ["written", "mixed"]}
+{"raw_stt": "Enlève les cales", "expected": ["Remove the Wheelchocks", "Ground Chocks Remove"], "tags": ["written", "french"]}
+{"raw_stt": "Mets les cales", "expected": ["Place the Wheelchocks", "Ground Chocks Place"], "tags": ["written", "french"]}
+{"raw_stt": "Demande de démarrage moteur", "expected": ["Request Startup"], "tags": ["written", "french"]}
+{"raw_stt": "Verrouille la cible", "expected": ["Lock Target"], "tags": ["written", "french"]}
+{"raw_stt": "Coupe lalimentation au sol", "expected": ["Ground Power Off"], "tags": ["written", "french", "opposite"]}
+{"raw_stt": "Retire léchelle", "expected": ["Ground Remove the Ladder"], "tags": ["written", "french"]}
+{"raw_stt": "Prêt au décollage", "expected": ["Ready for Takeoff", "Request Takeoff"], "tags": ["written", "french"]}
+{"raw_stt": "Nenlève pas les cales", "expected": [], "tags": ["written", "french", "negation"]}
+{"raw_stt": "Reçu for info", "expected": [], "tags": ["real_operator", "noise"]}
+{"raw_stt": "Ok retour sur fréquence", "expected": [], "tags": ["real_operator", "noise"]}
+{"raw_stt": "Virage à droite léger dans cinq secondes", "expected": [], "tags": ["real_operator", "noise"]}
+{"raw_stt": "Dans ce cas-là fais-le avec le menu F10", "expected": [], "tags": ["real_operator", "noise"]}
+{"raw_stt": "Clearance delivered Nellis Ground Putain ce nest pas le bon bouton", "expected": [], "tags": ["real_operator", "noise"]}
+{"raw_stt": "Attends deux minutes", "expected": [], "tags": ["written", "noise"]}

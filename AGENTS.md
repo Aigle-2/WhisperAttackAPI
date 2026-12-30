@@ -246,6 +246,28 @@ but never anything that does I/O (sockets, files, mic, network, UI).
     running (`is_dcs_running`), VAIVOX **red-alerts** (modal + red status) to order a DCS
     restart — the stale loaded panel could otherwise misfire. Full source-cited write-up in
     [`docs/VAICOM_F10_EXECUTION_CONTRACT.md`](docs/VAICOM_F10_EXECUTION_CONTRACT.md).
+  - **Language-model fallback** (ADR-0013) ✅, off by default (`llm_enabled`): when the
+    VoiceAttack return channel confirms `matched=false` in the snapper branch of
+    `route_command`, `InterpretCommand` asks a `LanguageModel` to pick one id from a shortlist.
+    Policy is pure domain (`domain/commands/interpretation.py`: shortlist, never-offered
+    commands, digit/negation guards; `instantiate_pattern` fills bracketed patterns with spoken
+    values only). Adapters in `infrastructure/llm/` speak two protocols over stdlib `urllib`
+    (OpenAI-compatible, Anthropic Messages); `factory.py` holds the provider presets, so a new
+    provider is one table row. An unknown match (`None`) never reaches the model: the command
+    may have fired. The PTT flow runs it on a background thread (the control loop also receives
+    the next press) and drops the answer if the pilot spoke again; simulate waits for it. The
+    dry-run endpoint never calls it. Telemetry records `interpretation`. The deterministic half
+    is gated in `tests/eval/test_interpretation_eval.py`; `tools/evaluate_language_model.py`
+    measures a real provider (billed requests).
+  - **Other languages** (ADR-0014) ✅, off by default (`llm_translation_enabled` +
+    `llm_languages`, needs `llm_enabled`): `TranslateCommands` translates the command list once
+    per language in background batches and stores it in
+    `%LOCALAPPDATA%\VAIVOX\command_translations_<code>.json` (never shipped, ADR-0005).
+    Translations are only extra wordings for `shortlist`; the model still picks, and VAIVOX
+    dispatches, the English command. `domain/commands/languages.py` rewrites each language's
+    number and negation words to digits and `not` before the guards; adding a language means
+    adding an entry there. Aircraft-tagged commands wait until that aircraft is reported. Only
+    French is measured (`tools/evaluate_language_model.py --language fr`).
   - **Agent API/MCP** (ADR-0010) ✅ read API **+ gated actions + MCP**: introspection
     endpoints `/status`, `/metrics`, `/reconciliations`, `/vocabulary` + `POST
     /reconcile/dry-run` over query use cases (off by default, localhost, optional bearer

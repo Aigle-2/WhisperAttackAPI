@@ -13,6 +13,7 @@ from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from threading import Event, Lock, Thread
 
+from vaivox.application.interpret_command import InterpretCommand
 from vaivox.application.learn_from_outcome import ApplyPolicy, LearnFromOutcome
 from vaivox.application.ports import (
     AudioRecorder,
@@ -42,8 +43,15 @@ from vaivox.application.refresh_vocabulary import (
     ReloadVocabulary,
 )
 from vaivox.application.shutdown import Shutdown
+from vaivox.application.translate_commands import TranslateCommands
 from vaivox.application.utterance_activity import UtteranceActivity
 from vaivox.application.vocabulary_commands import AddWordMapping, ForgetWordMapping
+from vaivox.domain.commands.dynamic_patterns import is_in_aircraft_scope
+from vaivox.domain.commands.interpretation import (
+    DEFAULT_MAX_CANDIDATES,
+    StaticCommand,
+    add_translations,
+)
 from vaivox.domain.commands.model import CommandSurface, MissionMenuEntry, VoiceAttackCommand
 from vaivox.domain.commands.resolver import CommandSurfaceResolver
 from vaivox.domain.reconciliation.snapper import (
@@ -63,6 +71,8 @@ from vaivox.infrastructure.dcs.hook_installer import (
 from vaivox.infrastructure.dcs.menu_listener import MissionMenuListener, menu_file_path
 from vaivox.infrastructure.inbound.control_server import ControlSocketServer
 from vaivox.infrastructure.kneeboard.sink import KneeboardSink
+from vaivox.infrastructure.llm.factory import build_model_source
+from vaivox.infrastructure.llm.language_settings import active_languages
 from vaivox.infrastructure.reload.matching import MatchingGeneration, ReloadableMatching
 from vaivox.infrastructure.stt.factory import create_stt_backend
 from vaivox.infrastructure.stt.keyterms import SttKeyterms
@@ -74,6 +84,7 @@ from vaivox.infrastructure.vocabulary.command_catalog import (
     CommandCatalogEntry,
     load_command_catalog,
 )
+from vaivox.infrastructure.vocabulary.command_translations import JsonCommandTranslationStore
 from vaivox.infrastructure.vocabulary.jsonl_repository import JsonlVocabularyRepository
 from vaivox.infrastructure.vocabulary.legacy_files import load_legacy_vocabulary
 from vaivox.infrastructure.vocabulary.migration import migrate_legacy_vocabulary
@@ -125,6 +136,8 @@ class WiredApp:
             mission overlay) — the "Core" tab of the UI commands browser.
         get_mission_phrases: Live mission-scoped F10 command phrases — the "F10" tab of the
             UI commands browser.
+        translate_commands: The one-time translation of the command list (ADR-0014). A
+            no-op unless other languages are selected.
         api_server: The introspection API server, or ``None`` when disabled.
         menu_listener: The live F10 menu UDP listener (ADR-0012), or ``None`` when the live
             menu is disabled. The entry point starts it on a daemon thread.
@@ -144,6 +157,7 @@ class WiredApp:
     get_mission_phrases: Callable[[], tuple[str, ...]]
     get_mission_display_phrases: Callable[[], tuple[str, ...]]
     get_current_aircraft: Callable[[], str | None]
+    translate_commands: TranslateCommands
     api_server: IntrospectionServer | None = None
     menu_listener: MissionMenuListener | None = None
     hook_installer: DcsHookInstaller | None = None
@@ -291,6 +305,54 @@ def build(
         else ApplyPolicy.PROPOSE_ONLY,
     )
 
+    # The language-model fallback (ADR-0013). It reads the generated catalog, not the live
+    # matching pair: mission F10 items are not VoiceAttack commands and are never offered.
+    get_language_model = build_model_source(config)
+    translations = JsonCommandTranslationStore(config.app_data_location)
+
+    def get_static_commands() -> list[StaticCommand]:
+        languages = active_languages(config)
+        commands = _static_commands(load_command_catalog(config.app_data_location, ()))
+        if not languages:
+            return commands
+        return add_translations(
+            commands, languages, [translations.load(language.code) for language in languages]
+        )
+
+    def get_commands_to_translate() -> list[StaticCommand]:
+        # Commands of one aircraft wait until it is flown, so nobody pays to translate the
+        # aircraft they do not own. Without the live menu, the aircraft is never known.
+        aircraft = get_current_aircraft()
+        aircraft_will_be_known = config.get_bool_setting(
+            "vaicom_f10_live_menu", True
+        ) and config.get_bool_setting("mission_f10_poll_enabled", True)
+        return [
+            command
+            for command in get_static_commands()
+            if not command.aircraft
+            or not aircraft_will_be_known
+            or (aircraft is not None and is_in_aircraft_scope(command.aircraft, aircraft))
+        ]
+
+    translate_commands = TranslateCommands(
+        get_language_model,
+        translations,
+        get_commands_to_translate,
+        lambda: active_languages(config),
+        reporter,
+    )
+    interpret_command = InterpretCommand(
+        get_language_model,
+        get_static_commands,
+        get_current_aircraft,
+        clock,
+        reporter,
+        lambda: config.get_int_setting(
+            "llm_max_candidates", DEFAULT_MAX_CANDIDATES, min_value=5, max_value=200
+        ),
+        lambda: active_languages(config),
+    )
+
     start_recording = StartRecording(recorder, reporter)
     stop_and_reconcile = StopAndReconcile(
         recorder,
@@ -306,6 +368,8 @@ def build(
         vocabulary_repository,
         learn_from_outcome,
         activity,
+        interpret_command,
+        _run_in_background,
     )
     shutdown = Shutdown(
         request_shutdown,
@@ -426,6 +490,7 @@ def build(
                 clock,
                 learn_from_outcome,
                 activity,
+                interpret_command,
             ),
             ForgetWordMapping(vocabulary_repository),
             host=config.get_api_host(),
@@ -448,6 +513,7 @@ def build(
         get_mission_phrases=get_mission_phrases,
         get_mission_display_phrases=get_mission_display_phrases,
         get_current_aircraft=get_current_aircraft,
+        translate_commands=translate_commands,
         api_server=api_server,
         menu_listener=menu_listener,
         hook_installer=hook_installer,
@@ -540,6 +606,23 @@ def _voiceattack_surfaces(entries: Sequence[CommandCatalogEntry]) -> list[Comman
             )
         )
     return surfaces
+
+
+def _run_in_background(step: Callable[[], None]) -> None:
+    """Run ``step`` on a daemon thread, logging a failure instead of losing it."""
+
+    def run() -> None:
+        try:
+            step()
+        except Exception:
+            _LOGGER.exception("A background utterance step failed.")
+
+    Thread(target=run, name="vaivox-llm-fallback", daemon=True).start()
+
+
+def _static_commands(entries: Sequence[CommandCatalogEntry]) -> list[StaticCommand]:
+    """Return the catalog as candidates for the language-model fallback."""
+    return [StaticCommand(entry.phrase, entry.aircraft) for entry in entries]
 
 
 def _core_command_entries(

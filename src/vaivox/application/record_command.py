@@ -8,8 +8,10 @@ user-visible behaviour (status messages, routing, blank-audio handling) is prese
 from __future__ import annotations
 
 import logging
-from dataclasses import dataclass
+from collections.abc import Callable
+from dataclasses import dataclass, replace
 
+from vaivox.application.interpret_command import Interpretation, InterpretCommand
 from vaivox.application.learn_from_outcome import LearnFromOutcome
 from vaivox.application.ports import (
     AudioRecorder,
@@ -103,6 +105,8 @@ class StopAndReconcile:
         repository: VocabularyRepository,
         learn_from_outcome: LearnFromOutcome | None = None,
         activity: UtteranceActivity | None = None,
+        interpret_command: InterpretCommand | None = None,
+        run_in_background: Callable[[Callable[[], None]], None] | None = None,
     ) -> None:
         """Wire the ports the stop-and-reconcile flow depends on.
 
@@ -132,6 +136,10 @@ class StopAndReconcile:
                 recorder's own flag only covers capture), so a hot vocabulary swap can
                 never change matching state mid-utterance. ``None`` creates a private
                 tracker (the window is still exception-safe, just observed by nothing).
+            interpret_command: The language-model fallback (ADR-0013), or ``None``.
+            run_in_background: Runs the language-model step off the calling thread. That
+                thread also receives the next push-to-talk press, so waiting for the model
+                on it would cut off the start of the next utterance. ``None`` waits.
         """
         self._recorder = recorder
         self._stt = speech_to_text
@@ -146,6 +154,9 @@ class StopAndReconcile:
         self._repository = repository
         self._learn_from_outcome = learn_from_outcome
         self._activity = activity if activity is not None else UtteranceActivity()
+        self._interpret_command = interpret_command
+        self._run_in_background = run_in_background
+        self._utterance_number = 0
 
     def execute(self) -> None:
         """Stop the current recording and route the reconciled command, if any."""
@@ -157,6 +168,7 @@ class StopAndReconcile:
             return
         _LOGGER.info("Stopping recording...")
         self._reporter.report("Stopped recording", StatusLevel.DETAIL)
+        self._utterance_number += 1
 
         # The in-flight window opens BEFORE recorder.stop() clears is_recording, so the
         # ADR-0009 idle gate never sees a gap between capture and routing.
@@ -210,6 +222,11 @@ class StopAndReconcile:
 
     def _route(self, result: ReconciliationResult) -> None:
         """Route the reconciled command to the kneeboard or VoiceAttack (shared logic)."""
+        number = self._utterance_number
+
+        def still_wanted() -> bool:
+            return number == self._utterance_number and not self._recorder.is_recording
+
         route_command(
             result,
             surface_matcher=self._surface_matcher,
@@ -221,6 +238,9 @@ class StopAndReconcile:
             clock=self._clock,
             reporter=self._reporter,
             learn_from_outcome=self._learn_from_outcome,
+            interpret_command=self._interpret_command,
+            run_in_background=self._run_in_background,
+            still_wanted=still_wanted,
         )
 
 
@@ -257,6 +277,9 @@ def route_command(
     clock: Clock,
     reporter: StatusReporter | None = None,
     learn_from_outcome: LearnFromOutcome | None = None,
+    interpret_command: InterpretCommand | None = None,
+    run_in_background: Callable[[Callable[[], None]], None] | None = None,
+    still_wanted: Callable[[], bool] = lambda: True,
 ) -> RouteOutcome:
     """Route a reconciled command, record telemetry, and stamp usage (PTT + simulate).
 
@@ -288,10 +311,17 @@ def route_command(
             VoiceAttack branch only, a confirmed not-matched / snap-abstained outcome is
             turned into a learned mapping proposal (propose-only by default). Best-effort;
             it swallows its own errors and never affects dispatch. ``None`` disables it.
+        interpret_command: Optional language-model fallback (ADR-0013). Consulted only when
+            VoiceAttack has confirmed it has no such command: an unknown result (no reply)
+            may mean the command did fire, and a second dispatch could then double it.
+        run_in_background: Runs the language-model step, with the bookkeeping that follows
+            it, off the calling thread. ``None`` waits for it.
+        still_wanted: Whether a late answer from the model may still be dispatched.
 
     Returns:
         The :class:`RouteOutcome` describing where the command went, the snap result, and
-        the match outcome.
+        the match outcome. When the language model runs in the background, it describes the
+        first dispatch only.
     """
     command = result.command_text
     snap: SnapResult | None = None
@@ -354,32 +384,8 @@ def route_command(
             match = dispatch_result.match
             destination = DispatchTargetKind.VOICEATTACK.value
             sent_text = dispatch.resolved_target or snap.text
-        if match is not None and match.matched:
-            # Only a positive match stamps usage; the submitted profile phrase carries the
-            # surviving tokens used by Tier 1 attribution.
-            _stamp_matched_usage(match.resolved_command or sent_text, repository, clock)
-        if learn_from_outcome is not None:
-            # VoiceAttack branch only: ``match`` is known here (F10 leaves it ``None`` and the
-            # learner treats that as no signal), and the snap near-misses are the candidate
-            # phrases. Best-effort — the learner swallows its own errors and never affects
-            # dispatch. A confirmed not-matched / snap-abstained outcome yields a proposal
-            # (propose-only by default; auto-apply writes a LEARNED mapping, ADR-0006).
-            learn_from_outcome.execute(result, snap, match)
 
-    telemetry.record(
-        ReconciliationOutcome(
-            raw_text=result.raw_text,
-            cleaned_text=result.cleaned_text,
-            command_text=result.command_text,
-            sent_text=sent_text,
-            destination=destination,
-            match=match,
-            snap=_snap_summary(snap),
-            resolution=_resolution_summary(resolution),
-            dispatch=dispatch,
-        )
-    )
-    return RouteOutcome(
+    first = RouteOutcome(
         destination=destination,
         sent_text=sent_text,
         snap=snap,
@@ -387,6 +393,69 @@ def route_command(
         resolution=resolution,
         dispatch=dispatch,
     )
+
+    def conclude(outcome: RouteOutcome, interpretation: Interpretation | None = None) -> None:
+        if outcome.match is not None and outcome.match.matched:
+            # Only a positive match stamps usage; the submitted profile phrase carries the
+            # surviving tokens used by Tier 1 attribution.
+            _stamp_matched_usage(
+                outcome.match.resolved_command or outcome.sent_text, repository, clock
+            )
+        if learn_from_outcome is not None and outcome.resolution is not None:
+            # VoiceAttack branch only: ``match`` is known here (F10 leaves it ``None`` and the
+            # learner treats that as no signal), and the snap near-misses are the candidate
+            # phrases. Best-effort — the learner swallows its own errors and never affects
+            # dispatch. A confirmed not-matched / snap-abstained outcome yields a proposal
+            # (propose-only by default; auto-apply writes a LEARNED mapping, ADR-0006).
+            learn_from_outcome.execute(result, outcome.snap, outcome.match)
+        telemetry.record(
+            ReconciliationOutcome(
+                raw_text=result.raw_text,
+                cleaned_text=result.cleaned_text,
+                command_text=result.command_text,
+                sent_text=outcome.sent_text,
+                destination=outcome.destination,
+                match=outcome.match,
+                snap=_snap_summary(outcome.snap),
+                resolution=_resolution_summary(outcome.resolution),
+                dispatch=outcome.dispatch,
+                interpretation=None if interpretation is None else interpretation.summary,
+            )
+        )
+
+    if (
+        interpret_command is None
+        or snap is None
+        or match is None
+        or match.matched
+        or not interpret_command.accepts(command)
+    ):
+        conclude(first)
+        return first
+    fallback = interpret_command
+
+    def interpret() -> RouteOutcome:
+        interpretation = fallback.execute(command, still_wanted)
+        outcome = first
+        if interpretation is not None and interpretation.command is not None:
+            dispatched = command_dispatcher.dispatch(VoiceAttackCommand(interpretation.command))
+            outcome = replace(
+                first,
+                sent_text=dispatched.dispatch.resolved_target or interpretation.command,
+                match=dispatched.match,
+                dispatch=dispatched.dispatch,
+            )
+        conclude(outcome, interpretation)
+        return outcome
+
+    if run_in_background is None:
+        return interpret()
+
+    def interpret_later() -> None:
+        interpret()
+
+    run_in_background(interpret_later)
+    return first
 
 
 class SimulateUtterance:
@@ -412,6 +481,7 @@ class SimulateUtterance:
         clock: Clock,
         learn_from_outcome: LearnFromOutcome | None = None,
         activity: UtteranceActivity | None = None,
+        interpret_command: InterpretCommand | None = None,
     ) -> None:
         """Wire the ports the simulate action routes through (mirrors the PTT flow).
 
@@ -431,6 +501,7 @@ class SimulateUtterance:
             activity: The utterance-in-flight tracker the ADR-0009 idle gate reads —
                 shared with the PTT flow, so a simulate dispatch also holds the matching
                 state stable while it routes. ``None`` creates a private tracker.
+            interpret_command: The language-model fallback (ADR-0013), or ``None``.
         """
         self._vocabulary = vocabulary
         self._surface_matcher = surface_matcher
@@ -443,6 +514,7 @@ class SimulateUtterance:
         self._clock = clock
         self._learn_from_outcome = learn_from_outcome
         self._activity = activity if activity is not None else UtteranceActivity()
+        self._interpret_command = interpret_command
 
     def execute(self, text: str) -> RouteOutcome:
         """Reconcile ``text`` and dispatch it for real, returning the route outcome.
@@ -486,6 +558,7 @@ class SimulateUtterance:
                 clock=self._clock,
                 reporter=self._reporter,
                 learn_from_outcome=self._learn_from_outcome,
+                interpret_command=self._interpret_command,
             )
         self._reporter.report(
             f"Simulated utterance: '{text}' -> sent '{outcome.sent_text}' to {outcome.destination}",

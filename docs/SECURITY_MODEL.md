@@ -30,6 +30,23 @@ Provider keys should live in user environment variables, not in `settings.cfg`. 
 redacts config keys containing `api_key`, `token`, `secret`, or `password` before writing
 configuration to the UI, logs, or introspection responses.
 
+## AI Fallback
+
+The AI fallback (ADR-0013) is off by default. When it is on and VoiceAttack does not know a
+command, VAIVOX sends the provider you chose the transcribed sentence and a shortlist of your
+command names (30 by default). It sends no audio, file, or account detail. What the provider
+keeps is governed by its own terms.
+
+If you also turn on other languages (ADR-0014), VAIVOX sends your command names to that provider
+once per language, to translate them.
+
+- Keys are read from environment variables only and are never logged.
+- Addresses must use `https`, except on this computer. Redirects are refused, so a key cannot
+  be forwarded to another host.
+- A preset's key is not sent to a changed address unless `llm_api_key_env` names it explicitly.
+- The model can only pick from the shortlist. VAIVOX then checks numbers and negations, and
+  never offers `Eject` commands.
+
 ## Telemetry
 
 Telemetry is local-only and enabled by default. It writes reconciliation records,

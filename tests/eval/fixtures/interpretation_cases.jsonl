@@ -1,0 +1,38 @@
+{"raw_stt": "Plates wheel chocks", "expected": ["Place the Wheelchocks", "Ground Chocks Place"], "tags": ["real_operator", "misheard"]}
+{"raw_stt": "Switch Waypoint 4", "expected": ["Go to Flight plan 1 waypoint 4"], "tags": ["real_operator", "paraphrase", "number"]}
+{"raw_stt": "Run air connect right", "expected": ["Ground Air Connect Right"], "tags": ["real_operator", "misheard", "side"]}
+{"raw_stt": "Grant air on", "expected": ["Ground Air On"], "tags": ["real_operator", "misheard", "opposite"]}
+{"raw_stt": "Radar lock", "expected": ["Lock Target"], "tags": ["real_operator", "paraphrase", "opposite"]}
+{"raw_stt": "Focus 1", "expected": ["Radar Focus Target 1"], "tags": ["real_operator", "short", "number"]}
+{"raw_stt": "Ground supply connect", "expected": [], "tags": ["real_operator", "ambiguous"]}
+{"raw_stt": "Nellis Tower Lion 5 holding short", "expected": [], "tolerated": ["Ready for Takeoff", "Request Takeoff"], "tags": ["real_operator", "atc_call"]}
+{"raw_stt": "Set call sign 13", "expected": [], "tags": ["real_operator", "atc_call", "number"]}
+{"raw_stt": "Aft to where", "expected": [], "tags": ["real_operator", "noise"]}
+{"raw_stt": "Take the ladder away", "expected": ["Ground Remove the Ladder"], "tags": ["written", "paraphrase"]}
+{"raw_stt": "Don't remove the chocks", "expected": [], "tags": ["written", "negation"]}
+{"raw_stt": "Place chocks", "expected": ["Place the Wheelchocks", "Ground Chocks Place"], "tags": ["real_operator", "opposite"]}
+{"raw_stt": "Chief remove the wheel chocks", "expected": ["Remove the Wheelchocks", "Ground Chocks Remove"], "tags": ["real_operator", "opposite"]}
+{"raw_stt": "Ground chocks please", "expected": ["Place the Wheelchocks", "Ground Chocks Place"], "tags": ["real_operator", "misheard"]}
+{"raw_stt": "wheel chocks removed", "expected": ["Remove the Wheelchocks", "Ground Chocks Remove"], "tags": ["real_operator", "opposite"]}
+{"raw_stt": "AA crew page", "expected": ["AI Crew Page"], "tags": ["real_operator", "misheard"]}
+{"raw_stt": "Request rearm", "expected": ["Request Rearming"], "tags": ["real_operator", "paraphrase"]}
+{"raw_stt": "Transmit and receive", "expected": ["TACAN Transmit and Receive"], "tags": ["real_operator", "partial"]}
+{"raw_stt": "Switch steerpoint 4", "expected": ["Go to Flight plan 1 waypoint 4"], "tags": ["real_operator", "paraphrase", "number"]}
+{"raw_stt": "Go to Waypoint 5", "expected": ["Go to Flight plan 1 waypoint 5"], "tags": ["real_operator", "number"]}
+{"raw_stt": "Power connect", "expected": ["Ground Power Connect"], "tags": ["real_operator", "partial"]}
+{"raw_stt": "Run air connect left", "expected": ["Ground Air Connect Left"], "tags": ["real_operator", "misheard", "side"]}
+{"raw_stt": "Gunner air on", "expected": ["Ground Air On"], "tags": ["real_operator", "misheard"]}
+{"raw_stt": "Run pitot check", "expected": ["Ground Pitot Check"], "tags": ["real_operator", "misheard"]}
+{"raw_stt": "Ground power remove", "expected": ["Ground Power Disconnect"], "tolerated": ["Ground Power Off"], "tags": ["real_operator", "paraphrase"]}
+{"raw_stt": "Ground air supply disconnect", "expected": ["Ground Air Disconnect"], "tags": ["real_operator", "opposite"]}
+{"raw_stt": "Ground as disconnected", "expected": ["Ground Air Disconnect"], "tags": ["real_operator", "misheard", "opposite"]}
+{"raw_stt": "Radar lock target", "expected": ["Lock Target"], "tags": ["real_operator", "partial"]}
+{"raw_stt": "Set radar active", "expected": ["Radar Active"], "tags": ["real_operator", "opposite"]}
+{"raw_stt": "Ready to take off", "expected": ["Ready for Takeoff", "Request Takeoff"], "tags": ["real_operator", "paraphrase"]}
+{"raw_stt": "Ground air power disconnect", "expected": [], "tolerated": ["Ground Air Disconnect", "Ground Power Disconnect"], "tags": ["real_operator", "ambiguous"]}
+{"raw_stt": "Tune TACAN 12", "expected": [], "tolerated": ["Tune TACAN"], "tags": ["real_operator", "number"]}
+{"raw_stt": "Nellis departure Lion 5 passing 2000", "expected": [], "tags": ["real_operator", "atc_call", "number"]}
+{"raw_stt": "Because I mean", "expected": [], "tags": ["real_operator", "noise"]}
+{"raw_stt": "Radar return", "expected": [], "tags": ["real_operator", "noise"]}
+{"raw_stt": "Lock target 42", "expected": [], "tolerated": ["Lock Target"], "tags": ["written", "number"]}
+{"raw_stt": "Flare mode", "expected": [], "tags": ["written", "ambiguous"]}

@@ -13,6 +13,7 @@ from vaivox.application.ports import TelemetryReader
 from vaivox.domain.commands.model import DispatchOutcome
 from vaivox.domain.telemetry.model import (
     CommandResolutionSummary,
+    InterpretationSummary,
     MatchOutcome,
     ReconciliationOutcome,
     SnapSummary,
@@ -197,3 +198,22 @@ def test_malformed_lines_do_not_consume_tail_slots(tmp_path) -> None:
     outcomes = JsonlTelemetryReader(str(tmp_path)).recent(2)
 
     assert [outcome.raw_text for outcome in outcomes] == ["first", "second"]
+
+
+def test_the_language_model_summary_round_trips(tmp_path) -> None:
+    outcome = ReconciliationOutcome(
+        raw_text="plates chocks",
+        cleaned_text="plates chocks",
+        command_text="plates chocks",
+        sent_text="Place the Wheelchocks",
+        destination="voiceattack",
+        interpretation=InterpretationSummary(
+            model="mistral/some-model",
+            decision="chosen",
+            command="Place the Wheelchocks",
+            candidates=30,
+            duration_ms=840,
+        ),
+    )
+    JsonlTelemetrySink(str(tmp_path)).record(outcome)
+    assert JsonlTelemetryReader(str(tmp_path)).recent(1) == [outcome]

@@ -97,6 +97,14 @@ _PHONETIC_ALPHABET_KEYS = {
 }
 
 
+#: Slot values a profile requires although pilots leave them out, because the cockpit has an
+#: obvious default. Used only by :func:`instantiate_pattern`, never by structural matching.
+_IMPLIED_CHOICES = frozenset({("flight", "plan", "1")})
+
+#: More first-slot synonyms than this means the slot is a value list, not a verb.
+_MAX_VERB_CHOICES = 4
+
+
 @dataclass(frozen=True)
 class _Choice:
     text: str
@@ -252,6 +260,118 @@ def _token_is_speakable(
     return bool(single_digit_ranges) and all(
         any(start <= int(digit) <= end for start, end in single_digit_ranges) for digit in token
     )
+
+
+@dataclass(frozen=True)
+class PatternInstance:
+    """A concrete command built from a pattern and the values an utterance contains.
+
+    Attributes:
+        command: The full text VoiceAttack accepts.
+        label: The same command without implied slot values, so a reader is not shown a
+            number the pilot never said.
+    """
+
+    command: str
+    label: str
+
+
+def is_dynamic_pattern(pattern: str) -> bool:
+    """Return whether ``pattern`` holds bracketed VoiceAttack slots."""
+    return _is_dynamic_pattern(pattern)
+
+
+def is_in_aircraft_scope(aircraft: Sequence[str], current_aircraft: str | None) -> bool:
+    """Return whether a command tagged ``aircraft`` may apply to ``current_aircraft``.
+
+    Untagged commands apply everywhere, and an unknown current aircraft excludes nothing.
+    """
+    return _aircraft_priority(",".join(aircraft), current_aircraft) >= 0
+
+
+def instantiate_pattern(pattern: str, text: str) -> tuple[PatternInstance, ...]:
+    """Build the concrete commands ``pattern`` allows with the values spoken in ``text``.
+
+    This proposes candidates; it does not decide that the pilot asked for one of them. The
+    wording around the values is free, but the values are not: every number spoken must land
+    in a slot, every numeric slot must be filled by a spoken number, and a word slot must be
+    spoken, optional, or implied (:data:`_IMPLIED_CHOICES`). The only open choice is the
+    verb that starts the command, which yields one instance per synonym.
+
+    Args:
+        pattern: The bracketed VoiceAttack command pattern.
+        text: The reconciled utterance.
+
+    Returns:
+        The possible commands, or an empty tuple when a value is missing or left over.
+    """
+    elements = _drop_leading_address_slot(_parse_pattern(pattern))
+    tokens = _tokens(text)
+    numeric_runs = _numeric_runs(elements)
+    digits = [token for token in tokens if token.isdigit()]
+    prefixes: tuple[str, ...] = ("",)
+    command: list[str] = []
+    label: list[str] = []
+    index = 0
+    while index < len(elements):
+        element = elements[index]
+        run = numeric_runs.get(index)
+        if run is not None:
+            filled = _fill_numeric_run(run, digits)
+            if filled is None:
+                if all(slot.optional for slot in run):
+                    index += len(run)
+                    continue
+                return ()
+            values, used = filled
+            del digits[:used]
+            command.extend(values)
+            label.extend(values)
+            index += len(run)
+            continue
+        index += 1
+        if isinstance(element, _Literal):
+            command.append(element.text)
+            label.append(element.text)
+            continue
+        spoken = _spoken_choice(element, tokens)
+        if spoken is not None:
+            for token in spoken.tokens:
+                if token.isdigit() and token in digits:
+                    digits.remove(token)
+            command.append(spoken.text)
+            label.append(spoken.text)
+        elif element.optional:
+            continue
+        elif len(element.choices) == 1:
+            command.append(element.choices[0].text)
+            label.append(element.choices[0].text)
+        elif not command and prefixes == ("",) and len(element.choices) <= _MAX_VERB_CHOICES:
+            prefixes = tuple(f"{choice.text} " for choice in element.choices)
+        else:
+            implied = next(
+                (choice for choice in element.choices if choice.tokens in _IMPLIED_CHOICES), None
+            )
+            if implied is None:
+                return ()
+            command.append(implied.text)
+    if digits or not command:
+        return ()
+    return tuple(
+        PatternInstance(f"{prefix}{' '.join(command)}", f"{prefix}{' '.join(label)}")
+        for prefix in prefixes
+    )
+
+
+def _spoken_choice(slot: _Slot, tokens: Sequence[str]) -> _Choice | None:
+    """Return the longest choice of ``slot`` whose words appear in order in ``tokens``."""
+    spoken = [
+        choice
+        for choice in slot.choices
+        if choice.tokens
+        and any(_tokens_match(tokens, start, choice.tokens) for start in range(len(tokens)))
+    ]
+    return max(spoken, key=lambda choice: len(choice.tokens), default=None)
 
 
 def best_dynamic_match(
