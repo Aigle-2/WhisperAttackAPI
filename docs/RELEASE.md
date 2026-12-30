@@ -42,6 +42,8 @@ vaivox_icon.png
 add_icon.png
 Set STT API Key.cmd
 README_FIRST.txt
+LICENSE
+THIRD_PARTY_NOTICES.md
 VoiceAttack\VAIVOX - VA Profile.vap
 VoiceAttack\Apps\VAIVOX\VaivoxVAPlugin.dll
 VoiceAttack\Apps\VAIVOX\VaivoxVAPlugin.deps.json
@@ -75,9 +77,20 @@ Manual release checks that require the real user stack:
   - VAICOM Config points at the active Saved Games profile (`DCS.openbeta` for OpenBeta).
   - VAICOM Editor -> FINISH has exported `Export\keywords.txt` or `Export\keywords.html`.
   - The FINISH clipboard payload has been pasted into VoiceAttack's `AI Communications`
-    command (`Keyword Collections` -> `When I Say`; identifiable by the leading keywords
-    `*AAA*; *Abort Inbound*; *Abort Refuel*; ...`) and the profile has been saved.
+    command (`Keyword Collections` -> `When I Say`; in VSPX mode, keyword lists in square
+    brackets) and the profile has been saved.
   - VAIVOX refresh imports module-specific phrases such as `Ground Air Connect Left`.
   - Speaking one imported phrase does not produce `Command '<phrase>' not found`.
+- In the F-4E, the VAIVOX window shows `Aircraft: F-4E-45MC`, and "Place the wheel chocks" works.
 
 VAICOM-derived data is generated locally and must not be redistributed in the release ZIP.
+
+## Publish
+
+1. In `CHANGELOG.md`, replace "not released yet" with the date, and update the known limits.
+2. Merge into `main`, then create the release. `--latest` is required: GitHub would otherwise keep
+   the older WhisperAttackAPI `v1.2.2-api.2` as the latest one.
+
+```powershell
+gh release create v<version> "dist\release\VAIVOX v<version>.zip" -R Aigle-2/WhisperAttackAPI --target main --latest --title "VAIVOX <version>" --notes-file <notes>
+```

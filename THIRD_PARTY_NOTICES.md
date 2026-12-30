@@ -1,7 +1,24 @@
 # Third-party notices
 
-VAIVOX interoperates with — but does not contain, bundle, or redistribute code or data
-from — the following third-party software.
+## Libraries bundled in the release
+
+The release ZIP contains Python 3.12, Tcl/Tk, and the libraries below. The license text of each
+library is in `_internal\<name>.dist-info`. Versions are pinned in
+[`uv.lock`](https://github.com/Aigle-2/WhisperAttackAPI/blob/main/uv.lock).
+
+| License | Libraries |
+| --- | --- |
+| LGPL-3.0 | [pystray](https://github.com/moses-palmer/pystray) |
+| LGPL-2.1 | [libsndfile](https://github.com/libsndfile/libsndfile), shipped by soundfile as a separate DLL |
+| Apache-2.0 | pid |
+| BSD | darkdetect, numpy, psutil, pyperclip, soundfile |
+| MIT and similar | cffi, keyboard, pillow, PyYAML, rapidfuzz, six, sounddevice (with PortAudio), text2digits, ttkbootstrap, wcwidth |
+| PSF-2.0 | Python, typing_extensions |
+
+pystray and libsndfile are used unmodified. To run VAIVOX with your own version of either, run it
+or rebuild it from its [source](https://github.com/Aigle-2/WhisperAttackAPI) with `build_exe.ps1`.
+
+VAIVOX also interoperates with, but does not contain, the software below.
 
 ## VAICOM (VAICOM PRO / VAICOM-Community)
 

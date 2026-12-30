@@ -11,7 +11,7 @@ In short, SeaTechNerd83 and I combined the two scripts to run voice commands thr
 > **VAIVOX** is an independent companion project for the DCS voice ecosystem. It is **not
 > affiliated with, or endorsed by, VAICOM Community** — it simply works alongside it.
 > VAICOM(PRO)-Community is the community-maintained, open-source successor to VAICOM PRO
-> ([VAICOMPRO-Community on GitHub](https://github.com/Hollywood-VAICOM/VAICOMPRO-Community)).
+> ([VAICOM-Community on GitHub](https://github.com/Penecruz/VAICOM-Community)).
 > VAIVOX is a divergence of [WhisperAttack](https://github.com/BojoteX/KneeboardWhisper) /
 > KneeboardWhisper; see the credits above.
 
@@ -54,42 +54,42 @@ Instructions for integrating with VAICOM can be located in the [VAICOM INTEGRATI
 
 ## Requirements
 
-- **VoiceAttack**
-  - [voiceattack.com](https://voiceattack.com)
-  - Plugins Enabled
-
-- **GPU (Optional, but Recommended)**
-  - Only required when using the `faster_whisper` backend.
-  - API-backed providers do not use local GPU resources.
-
-- **API key (API backends)**
-  - Create an API key for the provider configured in `settings.cfg`.
-  - Set it with `Set STT API Key.cmd` from the release folder.
-  - Do not put API keys in `settings.cfg` or commit them to the repository.
+- **Windows**, **DCS World**, and a microphone set as the Windows default input.
+- **[VoiceAttack 2](https://voiceattack.com)**, version 2.1.8 or later. VoiceAttack 1 is not supported.
+- **[VAICOM Community](https://github.com/Penecruz/VAICOM-Community)**, to turn the commands into DCS radio calls.
+- **An API key** for one speech-to-text provider: ElevenLabs (default), OpenAI, or Deepgram.
+  VAIVOX sends it only what you say while holding push-to-talk. See the
+  [cost estimate](#elevenlabs-cost-estimate).
+- A graphics card is only needed for the local `faster_whisper` backend, which needs no API key.
 
 ---
 
 ## Installation
 
-These instructions are for normal users. You do not need Python, Git, Visual Studio, CUDA, or any developer tooling when using the release ZIP.
+You do not need Python, Git, or any developer tool.
 
-1. Download the latest `VAIVOX` release ZIP from GitHub Releases.
-1. Extract the ZIP anywhere on your computer, for example:
+1. Download `VAIVOX v<version>.zip` from [GitHub Releases](https://github.com/Aigle-2/WhisperAttackAPI/releases)
+   and extract it anywhere, for example to your Desktop.
+2. Double-click `Set STT API Key.cmd` and paste your provider's API key.
+3. Close VoiceAttack, then double-click `Install VAIVOX VoiceAttack Plugin.exe`.
+4. In VoiceAttack, turn off speech recognition and enable plugins: steps 1 and 2 of
+   [Configuring VoiceAttack](#configuring-voiceattack).
+5. Connect your push-to-talk buttons to VAIVOX with the
+   [VAICOM guide](./VAICOM%20PRO/VAICOM_INTEGRATION.md). Without VAICOM, create the
+   [recording commands](#4-create-recording-commands) instead.
+6. Double-click `VAIVOX.exe`, then start DCS.
 
-```console
-C:\Program Files\VAIVOX
-```
+The programs are not signed, so Windows may show "Windows protected your PC". Choose **More info**,
+then **Run anyway**.
 
-or:
+**VAIVOX changes one DCS file.** To read the mission's F10 menu and your aircraft, it adds a block
+to `Scripts\UI\RadioCommandDialogPanel\RadioCommandDialogsPanel.lua`, which VAICOM also edits. If
+it does so while DCS is running, VAIVOX asks you to restart DCS.
 
-```console
-C:\Users\yourname\Desktop\VAIVOX
-```
-
-1. Open the extracted folder.
-1. Double-click `Set STT API Key.cmd` once and paste your provider API key.
-1. Double-click `VAIVOX.exe`.
-1. Create a shortcut to `VAIVOX.exe` if desired.
+- To prevent it, set `vaicom_f10_live_menu=false` in `settings.cfg` before the first start. You lose
+  the F10 commands and aircraft detection.
+- To undo it, set the same option, then repair DCS and let VAICOM reinstall its own changes. The file
+  as it was before VAIVOX is kept beside it as `RadioCommandDialogsPanel.lua.vaivox-backup`.
 
 Keep the folder structure intact. Do not move only the `.exe` file elsewhere; it must stay
 beside `_internal`, `settings.cfg`, `fuzzy_word.jsonl`, `word_mapping.jsonl`, the icon
@@ -109,6 +109,8 @@ VAIVOX v<version>\
   add_icon.png
   Set STT API Key.cmd
   README_FIRST.txt
+  LICENSE
+  THIRD_PARTY_NOTICES.md
   VoiceAttack\
     VAIVOX - VA Profile.vap
     Apps\
@@ -117,9 +119,9 @@ VAIVOX v<version>\
         VaivoxVAPlugin.deps.json
 ```
 
-Double-click `Install VAIVOX VoiceAttack Plugin.exe` to copy `VaivoxVAPlugin.dll` into
-`%APPDATA%\VoiceAttack2\Apps\VAIVOX`. When a local VoiceAttack install is detected, the
-installer also **removes** any stale VAIVOX plugin copy from that install's `Apps` folder —
+`Install VAIVOX VoiceAttack Plugin.exe` copies `VaivoxVAPlugin.dll` into
+`%APPDATA%\VoiceAttack2\Apps\VAIVOX`. When a local VoiceAttack install is detected, it
+also **removes** any stale VAIVOX plugin copy from that install's `Apps` folder —
 the plugin lives only in the user Apps folder, so VoiceAttack never warns about a duplicate
 plugin GUID.
 
@@ -248,7 +250,7 @@ it, let the translation finish, then switch back.
 - Calls to the mission's F10 menu (tower, ground, clearance) must stay in English.
 - With ElevenLabs, `elevenlabs_model=scribe_v3` also tells speech recognition which languages you
   mix, while `scribe_v2` only knows about `stt_language`. To hear which one understands you
-  better, read 12 sentences aloud (about $0.03):
+  better, read 12 sentences aloud (about $0.03) from the [source tree](DEVELOPMENT.md):
 
   ```console
   uv run --extra app python tools/compare_speech_to_text.py
@@ -318,11 +320,8 @@ After pressing **FINISH**, also update the active VoiceAttack profile as VAICOM 
 open VoiceAttack's profile editor, double-click **AI Communications** in the **Keyword
 Collections** category, clear the existing **When I Say** field, paste the clipboard
 contents, then apply/save the profile. If the command label is hard to spot, look for the
-large keyword-collection command whose **When I Say** field starts like:
-
-```text
-*AAA*; *Abort Inbound*; *Abort Refuel*; ...
-```
+very long **When I Say** field. In VSPX mode, which VAIVOX needs, it is made of keyword lists in
+square brackets. If yours is full of `*` signs instead, VAICOM is not in VSPX mode.
 
 If this VoiceAttack profile step is skipped, VAIVOX may recognize a phrase from
 `keywords.html` but VoiceAttack will still answer `Command '<phrase>' not found`.
@@ -340,8 +339,10 @@ background refresh run. VAIVOX reads `keywords.txt`, `keywords.html`, VAICOM pro
 WSO/RIO caches when present; this is what brings in module-specific phrases such as
 `Ground Air Connect Left`.
 
+The same can be done from the source tree:
+
 ```console
-python tools\generate_vaicom_keyterms.py
+uv run python tools\generate_vaicom_keyterms.py
 ```
 
 Pass `--vaicom-root` / `--saved-games` if auto-discovery misses a non-standard install or
@@ -469,7 +470,7 @@ A VAIVOX icon will be placed in your Windows system tray. Right-clicking this wi
 
 ![VAIVOX system tray icon](./screenshots/WhisperAttack%20system%20tray.png)
 
-Closing VoiceAttack will also stop and close VAIVOX.
+Closing VoiceAttack does not stop VAIVOX: it reconnects when VoiceAttack starts again.
 
 **NOTE:** There may be a slow startup time for the Whisper Model to download. This process only needs to take place once (unless you change the Whisper Model to be used)
 
@@ -529,7 +530,7 @@ In VoiceAttack, go to **Edit Profile**.
 #### New Command for "Start VAIVOX Recording":
 
 - **When this command executes:**
-  - Go to **Other → Advancced → Execute an External Plugin Function**.
+  - Go to **Other → Advanced → Execute an External Plugin Function**.
   - **Plugin**: Point it to the 'VAIVOX' plugin
   - **Plugin Context:**
 
@@ -543,7 +544,7 @@ Assign a joystick or key press to this command (e.g., "Joystick Button 14 (press
 
 #### Another Command for "Stop VAIVOX Recording":
 
-Same steps, except the **Parameters** is:
+Same steps, except that the **Plugin Context** is:
 
 ```
 Stop VAIVOX Recording

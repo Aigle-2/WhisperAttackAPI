@@ -8,11 +8,21 @@ Quick start
 2. Double-click "Install VAIVOX VoiceAttack Plugin.exe" to copy the plugin into your
    VoiceAttack 2 user Apps folder automatically and remove stale duplicate VAIVOX plugin
    copies from detected VoiceAttack install folders.
-3. Import "VoiceAttack\VAIVOX - VA Profile.vap" in VoiceAttack.
-4. In the imported profile, make sure the "Start VAIVOX Recording" and
-   "Stop VAIVOX Recording" plugin actions point to the VAIVOX plugin.
+3. In VoiceAttack, disable speech recognition and enable plugin support.
+4. With VAICOM, connect your push-to-talk buttons to VAIVOX with this guide:
+   https://github.com/Aigle-2/WhisperAttackAPI/blob/main/VAICOM%20PRO/VAICOM_INTEGRATION.md
+   Without VAICOM, import "VoiceAttack\VAIVOX - VA Profile.vap" and make sure its
+   "Start VAIVOX Recording" and "Stop VAIVOX Recording" actions point to the VAIVOX plugin.
 5. Double-click "VAIVOX.exe".
 6. Keep the "_internal" folder next to the exe.
+
+The programs are not signed: if Windows shows "Windows protected your PC", choose
+"More info", then "Run anyway".
+
+VAIVOX adds a block to one DCS file, RadioCommandDialogsPanel.lua, to read the mission F10
+menu and your aircraft. Set vaicom_f10_live_menu=false in settings.cfg to prevent it.
+
+Full documentation: https://github.com/Aigle-2/WhisperAttackAPI
 
 VoiceAttack / VAICOM connects to the VAIVOX server on 127.0.0.1:65432.
 
@@ -34,8 +44,8 @@ the vocabulary.
    the clipboard.
 3. In VoiceAttack, edit the "VAICOM for DCS World" profile. Open the "AI Communications"
    command in the "Keyword Collections" category, clear "When I Say", paste the clipboard
-   contents, then Apply/Done. If the label is not obvious, it is the large keyword command
-   whose "When I Say" starts with "*AAA*; *Abort Inbound*; *Abort Refuel*; ...".
+   contents, then Apply/Done. VAICOM must be in VSPX mode: the text is then made of keyword
+   lists in square brackets, not of words between * signs.
 4. In VAIVOX, click "Refresh VAICOM vocabulary" or restart VAIVOX.
 
 This enrichment is needed for module-specific phrases such as F-4E WSO/RIO commands.
@@ -71,7 +81,7 @@ Configuration files
 - word_mapping.jsonl: default transcription replacement aliases.
 
 The optional AI fallback (off by default) finds the command you meant when VoiceAttack does
-not know the wording. Turn it on in Settings; it works with any provider. See README.md.
+not know the wording. Turn it on in Settings; it works with any provider.
 
 Do not paste API keys into settings.cfg. Use "Set STT API Key.cmd" so keys are stored in
 your Windows user environment instead.

@@ -76,6 +76,15 @@ $ExcludeModules = @(
 # %LOCALAPPDATA%\VAIVOX on demand. The app runs on the generic seed until then.
 $DataFiles = @()
 
+# Libraries inside the executable: copying their metadata ships their license texts
+# (_internal\<name>.dist-info), which most of these licenses require.
+$BundledLibraries = @(
+    "cffi", "darkdetect", "keyboard", "numpy", "pid", "pillow", "psutil", "pyperclip",
+    "pystray", "PyYAML", "rapidfuzz", "six", "sounddevice", "soundfile", "text2digits",
+    "ttkbootstrap", "typing_extensions", "wcwidth"
+)
+$LicenseMetadata = $BundledLibraries | ForEach-Object { "--copy-metadata"; $_ }
+
 if ($Profile -eq "full") {
     $AppName = "VAIVOX-Full"
     $SyncExtra = "full"
@@ -117,10 +126,13 @@ if ($Clean) {
 # Provision the pinned Python (.python-version) and the locked deps for this profile,
 # plus the PyInstaller build group. --frozen builds strictly from the committed lock.
 uv sync --frozen --extra $SyncExtra --group build
+if ($LASTEXITCODE -ne 0) { throw "uv sync failed with exit code $LASTEXITCODE." }
 
 if (Get-Command dotnet -ErrorAction SilentlyContinue) {
     dotnet build $PluginProjectPath -c Release
+    if ($LASTEXITCODE -ne 0) { throw "dotnet build failed with exit code $LASTEXITCODE." }
     dotnet build $PluginInstallerProjectPath -c Release
+    if ($LASTEXITCODE -ne 0) { throw "dotnet build failed with exit code $LASTEXITCODE." }
 }
 elseif (!(Test-Path $PluginDllPath) -or !(Test-Path $PluginInstallerExePath)) {
     throw "VoiceAttack plugin artifacts are missing and dotnet is not available to build them."
@@ -138,9 +150,10 @@ $PyInstallerArgs = @(
     "--copy-metadata", "vaivox",
     "--distpath", $PackageRoot,
     "--name", $AppName
-) + $ExcludeModules + $DataFiles + @("--paths", "src", "src\vaivox\main.py")
+) + $LicenseMetadata + $ExcludeModules + $DataFiles + @("--paths", "src", "src\vaivox\main.py")
 
 uv run @PyInstallerArgs
+if ($LASTEXITCODE -ne 0) { throw "PyInstaller failed with exit code $LASTEXITCODE." }
 
 $Assets = @(
     "settings.cfg",
@@ -149,7 +162,9 @@ $Assets = @(
     "vaivox_icon.png",
     "add_icon.png",
     "Set STT API Key.cmd",
-    "README_FIRST.txt"
+    "README_FIRST.txt",
+    "LICENSE",
+    "THIRD_PARTY_NOTICES.md"
 )
 
 foreach ($Asset in $Assets) {
@@ -194,6 +209,8 @@ $ExpectedReleaseItems = @(
     "add_icon.png",
     "Set STT API Key.cmd",
     "README_FIRST.txt",
+    "LICENSE",
+    "THIRD_PARTY_NOTICES.md",
     "VoiceAttack\VAIVOX - VA Profile.vap",
     "VoiceAttack\Apps\VAIVOX\VaivoxVAPlugin.dll",
     "VoiceAttack\Apps\VAIVOX\VaivoxVAPlugin.deps.json"

@@ -54,8 +54,8 @@ build_api_only.cmd
 This creates:
 
 ```console
-dist\release\VAIVOX v1.2.2\VAIVOX.exe
-dist\release\VAIVOX v1.2.2.zip
+dist\release\VAIVOX v<version>\VAIVOX.exe
+dist\release\VAIVOX v<version>.zip
 ```
 
 For the larger offline-capable build with local `faster_whisper` support, double-click:
