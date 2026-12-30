@@ -1,61 +1,111 @@
-# Vaicom Integration
+# VAICOM integration
 
-Vaicom is a VoiceAttack plugin used to integrate with Digital Combat Simulator (DCS) for communicating with AI units without needing to use the F10 comms menus.
+VAICOM is the VoiceAttack plugin that talks to the AI units in Digital Combat Simulator
+(DCS) without going through the comms menus. This guide connects it to VAIVOX: your radio
+push-to-talk (TX) buttons start and stop the VAIVOX recording, and VoiceAttack hands the
+transcribed command to VAICOM.
 
-These instructions detail how to integrate Whisper server with VoiceAttack and Vaicom.
+The VAICOM manual is available on the VAICOM Community Discord server.
 
-The Vaicom manual can be found on the Vaicom Community Discord server.
+> Some screenshots below predate VAIVOX and show the old `WASC` plugin with
+> `Start Whisper Recording` / `Stop Whisper Recording`. **Do not copy those values**: follow
+> the text, which gives the ones VAIVOX expects.
 
-## Vaicom VSPX Speech Processing Mode
+## Before you start
 
-Within the Vaicom configuration the speech processing engine must be set to VSPX in the preferences. This is due to VoiceAttack not supporting
-wildcard (`*`) characters when matching "When I say" commands when it is executed by the Whisper server. This lack of support means that there must
-be an exact match on the text between wildcards. This breaks the Vaicom integration as it does not match on the full sentences that you speak.
+- VAICOM works in DCS and its **VAICOM for DCS World** profile is imported in VoiceAttack 2.
+- The VAIVOX plugin is installed and plugin support is enabled in VoiceAttack
+  (see [Configuring VoiceAttack](../README.md#configuring-voiceattack)).
+- Your speech-to-text API key is set (see [API key setup](../README.md#api-key-setup)).
 
-The exported key words from the Vaicom database when run in this mode use official supported "When I say" VoiceAttack syntax that is required for Whisper.
-This syntax allows for full sentences, with optional words and dynamic use of participant names etc.
+## 1. Set VAICOM to VSPX mode
 
-## Vaicom keywords database
+In the VAICOM preferences, set the speech processing engine to **VSPX**.
 
-The Vaicom configuration contains an editor that can be used to add aliases for commands. WhisperAttack converts textual numbers to numerical values, e.g. "two" is 2. Because of this aliases will need to be added for keywords that contain textual numbers. For example, your wingman has the existing aliases of "two", "winger", and "bozo". You will need to add another alias for this with a value of `2`. This will need to be repeated for the other wingmen, and other items in the list of aliases shown in the editor. Refer to the Vaicom manual for instructions on how to do this.
+VoiceAttack does not support wildcards (`*`) in "When I say" when a plugin submits the
+command, so full sentences do not match in the other mode. In VSPX mode VAICOM exports
+keywords in a syntax that supports full sentences, optional words, and participant names.
 
-![keywords database](./screenshots/Vaicom%20keywords%20database.png)
+## 2. Disable speech recognition in VoiceAttack
 
-**NOTE:** As of Vaicom 3.0.0 support has been added so that wingmen, and other items, are already present with numerical values so do not need to be updated. Numerical values would still need to be applied to other items if ncessary, e.g. the JTAC command "Ten seconds" would need an alias of "10 Seconds".
+Disable VoiceAttack's own speech recognition (see
+[the README](../README.md#1-disable-all-speech-recognition-within-voiceattack)), then
+restart VoiceAttack. Its log should say that speech recognition is disabled. If you leave it
+on, each command can fire twice: once from Windows, once from VAIVOX.
 
-## Vaicom VoiceAttack profile
+## 3. Connect the TX buttons to VAIVOX
 
-The default Vaicom profile that is imported into VoiceAttack requires modifications for executing the `WASC` (WhisperAttackSendCommand) plugin with the `Start Whisper Recording` or `Stop Whisper Recording` Plugin Context value when TX buttons are pressed and released.
+Edit the **VAICOM for DCS World** profile. In the **Push-To-Talk** category, every TX button
+you use has two commands, `Transmit TXn press` and `Transmit TXn release`. For each one:
 
-### Disable speech recognition
+1. Open the command.
+2. Choose **Other > Advanced > Execute an External Plugin Function**.
+3. Set **Plugin** to **VAIVOX**.
+4. Set **Plugin Context** to the exact value below:
 
-You need to disable speech recognition in VoiceAttack so that only the Whisper transcribed commands are used. If you do not do so then you get duplicate commands issued, once for the normal Windows speech recognition engine, and then a second one from the Whisper transcribed text that is sent to VA. This requires a restart of VoiceAttack and you should now see the message stating voice recognition is disabled.
+   | Command | Plugin Context |
+   | --- | --- |
+   | `Transmit TXn press` | `Start VAIVOX Recording` |
+   | `Transmit TXn release` | `Stop VAIVOX Recording` |
 
-### Run command for each TX button
+5. Leave "Wait for the plugin function to finish before continuing" unchecked.
+6. Click **OK**, then **Up** until the VAIVOX action comes first. Keep the existing VAICOM
+   action (`ptt.hotkey.TXn.press` or `ptt.hotkey.TXn.release`) after it.
 
-For each of the TX button press and release commands you need to add an associated `Execute external plugin` action for the WhisperAttack `WASC` plugin. See the README for instructions on installing this plugin into VoiceAttack.
+**Coming from WhisperAttack?** Replace the old `WASC` action instead of adding a second one.
+Any context other than the two above is refused with `Unknown VAIVOX plugin context` in the
+VoiceAttack log.
 
-- Open each Push-To-Talk button command
-- Go to **Other > Advanced > Execute and External Plugin Function** and select the `WASC` plugin from the Plugin dropdown
-- The **Plugin Context** for press buttons need a value of `Start Whisper Recording` and for release buttons this needs a value of `Stop Whisper Recording`
-- Select the added action and click **Up** so that this occurs first in the sequence
+The command editor and plugin window (older screenshot, use the values above):
 
-![Add run application to push to talk](./screenshots/Add%20execute%20plugin%20to%20push%20to%20talk.png)
+![Adding a plugin action to a TX command](./screenshots/Start%20and%20stop%20on%20all%20tx%20buttons.png)
 
-This needs to be done for all TX buttons in use.
+The Push-To-Talk category once every TX button is done (older screenshot, use the values
+above):
 
-![Start and stop on all tx buttons](./screenshots/Start%20and%20stop%20on%20all%20tx%20buttons.png)
+![Plugin actions on every TX button](./screenshots/Add%20execute%20plugin%20to%20push%20to%20talk.png)
 
+## 4. Export the VAICOM keywords
 
-## Testing Vaicom integration
+1. Open the VAICOM **Editor** tab and click **FINISH**. This exports the keyword database
+   and copies the keyword list to the clipboard.
+2. In the VoiceAttack profile, open the command described as **AI Communications**, in the
+   **Keyword Collections** category.
+3. Clear **When I say**, paste the clipboard, then save the command and the profile.
+4. In VAIVOX, click **Refresh VAICOM vocabulary**.
 
-Start the WhisperAttack server, Vaicom, then start DCS and jump into an instant action mission for testing. Turn on your plane's battery and radio and then use the correct TX button for the relevant radio. For example, requesting startup from the ATC. You may need to issue one press/release with "ATC Select" to select the recipient, and then another press/release for "Request startup".
+Repeat these steps after every VAICOM update or alias change. If you skip step 3, VAIVOX may
+recognize a phrase that VoiceAttack does not know.
 
-As per the Vaicom documentation when participants are used in the voice command when using the VSPX mode then they should be said with no pauses. For example, "ATC request startup". When using WhisperAttack this would also be required as it says the full sentence in one go, with no pause between participant and command, hence does not wait for an acknoledgement of the participant prior to issuing the command.
+![VAICOM keyword editor](./screenshots/VAICOM%20keywords%20database.png)
 
-You should see the following occur:
-1. The whisper server transcribe your spoken words to text and sends them to VoiceAttack
-1. VoiceAttack locate the correct "When I say" command and send it to Vaicom
-1. The associated radio command made in DCS
+### Numbers in aliases
 
-![WhisperAttack UI and VoiceAttack](./screenshots/WhisperAttack%20UI%20and%20VoiceAttack.png)
+VAIVOX converts spoken numbers to digits ("two" becomes `2`), so a keyword containing a
+number word needs an alias with the digit. For example, the JTAC command "Ten seconds" needs
+the alias `10 seconds`. VAICOM 3.0.0 and later already includes the numeric aliases for
+wingmen and other items.
+
+## 5. Test in DCS
+
+1. Start VoiceAttack with the VAICOM profile, then VAIVOX, then DCS.
+2. Load an instant action mission, and turn on the battery and the radio.
+3. Hold the TX button of the right radio, say "ATC request startup" in one go, and release.
+   You do not need to pause between the recipient and the command. If VAICOM has no ATC
+   selected, say "ATC select" first with its own press and release.
+
+You should see, in order:
+
+1. `Start VAIVOX recording`, then `Stop VAIVOX recording` in the VoiceAttack log.
+2. The transcription, then `VoiceAttack matched: ...` in the VAIVOX window.
+3. The radio call in DCS.
+
+## Troubleshooting
+
+| What you see | What to check |
+| --- | --- |
+| Nothing in the VAIVOX window when you press TX | VAIVOX is running, and the TX command calls the **VAIVOX** plugin |
+| `Unknown VAIVOX plugin context` | The Plugin Context must match step 3 exactly |
+| `VoiceAttack has no command for: ...` | Redo step 4, and check that the VAICOM profile is active |
+| Each command fires twice | Speech recognition is still on (step 2), or an old `WASC` action is still there (step 3) |
+| `VoiceAttack matched`, but nothing in DCS | The problem is between VAICOM and DCS: check the radio, its power, and the VAICOM log |
