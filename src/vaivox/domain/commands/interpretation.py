@@ -13,6 +13,7 @@ from dataclasses import dataclass, replace
 
 from rapidfuzz import fuzz
 
+from vaivox.domain.commands.aircraft_commands import AircraftCommands, KnownCommand
 from vaivox.domain.commands.dynamic_patterns import (
     instantiate_pattern,
     is_dynamic_pattern,
@@ -40,8 +41,8 @@ _NEGATIVE_COMMAND_WORDS = _NEGATIONS | {"no", "negative"}
 #: First words of commands that must be spoken exactly: ejecting is irreversible, a
 #: transmit key is not a request, and an ``Action`` name is an F10 item VoiceAttack lacks.
 _NEVER_OFFERED = frozenset({"eject", "transmit", "action"})
-#: Crew members of one specific aircraft. VAICOM exports their commands without an aircraft
-#: tag, so they are only offered when the pilot addresses them.
+#: Other names VAICOM accepts for one crew member. Their commands repeat that member's own
+#: ones, so they are only offered when the pilot addresses them.
 _CREW_NAMES = frozenset({"gunner", "steve"})
 
 #: Reciprocal-rank offset: keeps one signal's top hit from drowning the other signals.
@@ -145,9 +146,7 @@ def shortlist(
     candidates: list[Candidate] = []
     wordings: list[list[tuple[str, ...]]] = []
     seen: set[str] = set()
-    for command in commands:
-        if not is_in_aircraft_scope(command.aircraft, current_aircraft):
-            continue
+    for command in _for_aircraft(commands, current_aircraft):
         for candidate in _candidates_for(command.phrase, text):
             words = _words(candidate.label)
             key = "".join(words)
@@ -190,6 +189,36 @@ def is_consistent(text: str, candidate: Candidate) -> bool:
     if _digits(spoken) != _digits(label):
         return False
     return not (_NEGATIONS.intersection(spoken) and not _NEGATIVE_COMMAND_WORDS.intersection(label))
+
+
+def _for_aircraft(
+    commands: Sequence[StaticCommand], current_aircraft: str | None
+) -> list[StaticCommand]:
+    """Keep the commands of the aircraft being flown, in its own words (ADR-0015).
+
+    A general command the aircraft replaces is dropped, and its wordings help to find the
+    aircraft's own command.
+    """
+    if not current_aircraft:
+        return list(commands)
+    policy = AircraftCommands(KnownCommand(item.phrase, item.aircraft) for item in commands)
+    kept: list[StaticCommand] = []
+    borrowed: dict[str, list[str]] = {}
+    for command in commands:
+        if not is_in_aircraft_scope(command.aircraft, current_aircraft):
+            continue
+        own = policy.replacements(command.phrase, current_aircraft)
+        if not own:
+            kept.append(command)
+        for phrase in own:
+            borrowed.setdefault(phrase, []).extend((command.phrase, *command.translations))
+    return [
+        replace(
+            command,
+            translations=(*command.translations, *borrowed.get(command.phrase, ())),
+        )
+        for command in kept
+    ]
 
 
 def _candidates_for(phrase: str, text: str) -> tuple[Candidate, ...]:

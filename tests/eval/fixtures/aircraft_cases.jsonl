@@ -1,0 +1,14 @@
+{"text": "Ground chocks please", "aircraft": "F-4E-45MC", "sent": "Ground Chocks Place", "note": "recorded"}
+{"text": "Ground chocks removed", "aircraft": "F-4E-45MC", "sent": "Ground Chocks Remove", "note": "recorded"}
+{"text": "Ground as disconnected", "aircraft": "F-4E-45MC", "sent": "Ground Air Disconnect", "note": "recorded"}
+{"text": "Ground air to connect", "aircraft": "F-4E-45MC", "sent": null, "note": "recorded; left or right was not said"}
+{"text": "wheel chocks removed", "aircraft": "F-4E-45MC", "sent": null, "note": "recorded; too far to snap"}
+{"text": "Place the wheel chocks", "aircraft": "F-4E-45MC", "sent": "Ground Chocks Place"}
+{"text": "Place the wheel chocks", "aircraft": "F-16C_50", "sent": "Place the Wheelchocks"}
+{"text": "Place the wheel chocks", "aircraft": null, "sent": "Place the Wheelchocks"}
+{"text": "Remove the Wheelchocks", "aircraft": "F-4E-45MC", "sent": "Ground Chocks Remove"}
+{"text": "Ground power on", "aircraft": "F-4E-45MC", "sent": "Ground Power Connect"}
+{"text": "Ground power off", "aircraft": "F-4E-45MC", "sent": "Ground Power Disconnect"}
+{"text": "Ground power on", "aircraft": "F-16C_50", "sent": "Ground Power On"}
+{"text": "Connect ground air", "aircraft": "F-4E-45MC", "sent": null, "note": "left or right was not said"}
+{"text": "Ground air disconnected", "aircraft": "F-16C_50", "sent": null, "note": "must not become Connect Ground Air"}

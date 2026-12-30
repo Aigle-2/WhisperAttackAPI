@@ -358,3 +358,30 @@ def test_discover_vaicom_root_returns_none_when_absent(monkeypatch):
     monkeypatch.setattr(generator, "_discovery_candidates", list)
 
     assert discover_vaicom_root() is None
+
+
+def test_generate_command_catalog_tags_the_other_names_of_george(tmp_path):
+    """VAICOM lists "Gunner ..." and "Steve ..." without saying they are the AH-64D's."""
+    root = tmp_path / "VAICOMPRO"
+    (root / "Export").mkdir(parents=True)
+    (root / "Profiles").mkdir()
+    (root / "Export" / "keywords.html").write_text(
+        '<table><tr><td class="action">George Cease Fire</td>'
+        '<td class="group"><div>AH-64D AI CP/G | Weapons</div></td>'
+        '<td class="aliases"><span class="alias-item">George Cease Fire</span></td></tr></table>',
+        encoding="utf-8",
+    )
+    (root / "Export" / "keywords.txt").write_text(
+        "[Gunner Cease Fire; Steve Cease Fire; Gunner Unknown Request; Request Rearming]",
+        encoding="utf-8",
+    )
+
+    catalog = generate_command_catalog(root, tmp_path / "saved")
+
+    assert {entry.phrase: entry.aircraft for entry in catalog} == {
+        "George Cease Fire": ("AH-64D",),
+        "Gunner Cease Fire": ("AH-64D",),
+        "Steve Cease Fire": ("AH-64D",),
+        "Gunner Unknown Request": (),
+        "Request Rearming": (),
+    }

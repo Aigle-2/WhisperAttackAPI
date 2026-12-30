@@ -38,6 +38,11 @@ uses the translations only to build the shortlist.
 
 - The right command is now among the candidates for all 20 sentences, with translations made by
   a small local model. That model then picked 18 of 20 with no wrong command.
+- Claude Sonnet 5.6 was measured on the whole chain with the real VAICOM catalog, and VoiceAttack
+  and DCS simulated. It translated 1,141 commands in 70 seconds for $0.43, then handled 30 of 30
+  French and mixed sentences correctly in the F-4E, with a median answer time of about 1 second.
+- The small local model (Gemma 4 E4B) fired a wrong command for 5 of the same 30 sentences. It is
+  not good enough for French.
 - Only French has been measured, on sentences written for the test. The other languages use the
   same code and need native speakers to confirm their words.
 - Every command name is sent to the provider once per language.

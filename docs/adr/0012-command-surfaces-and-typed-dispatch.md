@@ -177,6 +177,13 @@ against a live-like menu containing other departure routes, callsigns, and numer
 entries. The numeric entries no longer hijack the call; genuine equal-specificity matches
 still abstain.
 
+**A faint resemblance to a mission item no longer blocks other commands** *(2026-12-30)*.
+Abstaining on an F10 surface sends nothing, neither to VoiceAttack nor to the AI fallback. In
+recorded flights that rightly stopped tower and departure calls, but it also stopped "Switch
+Waypoint quatre" because of `Check in` (score 60). Below the `high` threshold, an utterance that
+does not address a controller now continues to the static commands. Ambiguity between confident
+matches, unavailable items and calls to a controller still send nothing.
+
 **VAIVOX-after-DCS restart race fixed in v7.** Live operator evidence exposed the gap: DCS
 had published revision 3 at 04:14, then VAIVOX restarted at 04:38. The new listener correctly
 refused to restore the 04:14 disk mirror, but v6 only transmitted when the menu changed, so

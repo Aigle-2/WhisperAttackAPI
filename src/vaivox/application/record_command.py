@@ -715,7 +715,9 @@ def _report_resolution_diagnostics(
     surface = resolution.surface
     if resolution.decision is CommandResolutionDecision.RESOLVED and surface is not None:
         score = _format_score(resolution.score)
-        if resolution.matched_alias == command:
+        if resolution.reason is not None:
+            reporter.report(f"Command surface: {resolution.reason}", StatusLevel.WARNING)
+        elif resolution.matched_alias == command:
             reporter.report(
                 f"Command surface: exact '{surface.label}' ({surface.source}, score {score})",
                 StatusLevel.DETAIL,

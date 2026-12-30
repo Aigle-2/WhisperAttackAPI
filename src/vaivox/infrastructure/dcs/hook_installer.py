@@ -30,6 +30,8 @@ _LOGGER = logging.getLogger(__name__)
 #: Bump when the Lua changes so :meth:`ensure_installed` replaces an older deployed block.
 #: (``ensure_installed`` also compares the full rendered content, so any Lua change
 #: redeploys even without a bump — the version documents the wire behavior in the panel.)
+#: v12 reads the flown aircraft from ``DCS.getPlayerUnitType``, as VAICOM does:
+#: ``LoGetSelfData`` alone returned nothing in a live mission.
 #: v11 retries the VAICOM scanner install on the GUI frame callback for a bounded window
 #: when ``vaicom.init.start`` is absent at load (VAICOM absent/reordered/renamed), and
 #: sends a distinct ``scanner_unavailable`` marker when it never appears — so a dead
@@ -44,7 +46,7 @@ _LOGGER = logging.getLogger(__name__)
 #: v7 periodically re-sends the settled snapshot at the same menu revision so a VAIVOX
 #: process restarted after DCS can establish a fresh live handshake. v6 introduced the scan
 #: of the authoritative ``data.menuOther`` tree that VAICOM itself exports.
-_HOOK_VERSION = "v11"
+_HOOK_VERSION = "v12"
 
 #: Suffix of the one-shot backup written next to the panel before the first rewrite.
 #: Never overwritten once present, so it preserves the pristine pre-hook panel for a
@@ -154,6 +156,12 @@ local _vaivox_ok, _vaivox_err = base.pcall(function()
   end
 
   local function current_aircraft()
+    if base.DCS and base.DCS.getPlayerUnitType then
+      local ok_type, unit_type = base.pcall(base.DCS.getPlayerUnitType)
+      if ok_type and base.type(unit_type) == "string" and unit_type ~= "" then
+        return unit_type
+      end
+    end
     if base.Export and base.Export.LoGetSelfData then
       local ok_self, self_data = base.pcall(base.Export.LoGetSelfData)
       if ok_self and base.type(self_data) == "table" then

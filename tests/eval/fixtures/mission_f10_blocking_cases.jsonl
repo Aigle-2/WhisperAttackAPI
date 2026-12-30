@@ -1,0 +1,7 @@
+{"raw_stt": "Switch Waypoint quatre", "blocked": false, "tags": ["real_operator"]}
+{"raw_stt": "Run pitot check", "blocked": false, "tags": ["real_operator"]}
+{"raw_stt": "Ground pitot check", "blocked": false, "tags": ["real_operator", "ground_crew"]}
+{"raw_stt": "Nellis departure car 31 airborne", "blocked": true, "tags": ["real_operator", "controller"]}
+{"raw_stt": "Nellis departure Lion 5 passing 2000", "blocked": true, "tags": ["real_operator", "controller"]}
+{"raw_stt": "Nellis Ground Lion 5 request taxi", "blocked": true, "tags": ["real_operator", "controller"]}
+{"raw_stt": "Kobuleti departure Lion 5 airborne", "blocked": true, "tags": ["written", "controller", "other_airfield"]}

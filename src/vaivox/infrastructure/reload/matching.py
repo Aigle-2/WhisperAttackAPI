@@ -28,7 +28,7 @@ from threading import Lock
 from typing import Protocol
 
 from vaivox.domain.commands.model import CommandResolution, CommandSurface
-from vaivox.domain.reconciliation.snapper import PhraseSnapper, SnapResult
+from vaivox.domain.reconciliation.snapper import SnapResult
 from vaivox.infrastructure.reload.idle_gated import IdleGatedSwap
 
 
@@ -43,11 +43,22 @@ class ResolverSnapshot(Protocol):
         """Resolve ``text`` to a command surface, or abstain/raw."""
 
 
+class SnapperSnapshot(Protocol):
+    """Frozen phrase-snapper snapshot."""
+
+    @property
+    def phrase_index(self) -> tuple[str, ...]:
+        """The phrases this snapshot snaps to."""
+
+    def snap(self, text: str) -> SnapResult:
+        """Snap ``text`` to a phrase, or abstain/raw."""
+
+
 @dataclass(frozen=True)
 class MatchingGeneration:
     """One immutable vocabulary generation: the snapper/resolver pair built together."""
 
-    snapper: PhraseSnapper
+    snapper: SnapperSnapshot
     resolver: ResolverSnapshot
 
 

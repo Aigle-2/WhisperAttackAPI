@@ -18,8 +18,9 @@ from pathlib import Path
 _LOGGER = logging.getLogger(__name__)
 
 COMMAND_CATALOG_FILE = "command_catalog.json"
-#: Bump to regenerate installed catalogs. 3: the 2,000-phrase cap is gone.
-COMMAND_CATALOG_VERSION = 3
+#: Bump to regenerate installed catalogs. 3: the 2,000-phrase cap is gone. 4: the other names
+#: of the AH-64D crew member carry their aircraft.
+COMMAND_CATALOG_VERSION = 4
 
 
 @dataclass(frozen=True)

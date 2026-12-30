@@ -23,6 +23,9 @@ from vaivox.domain.commands.model import (
 # label like ``FARP_ALPHA`` must tokenize as separate words to gain semantics and
 # entity tokens — treat ``_`` as a separator (mirrors the resolver tokenizer).
 _PUNCTUATION = re.compile(r"[^\w\s]|_", flags=re.UNICODE)
+#: A radio call names the controller first, after the airfield if any.
+_CALL_OPENING_WORDS = 4
+_CONTROLLER_WORDS = frozenset({"tower", "departure", "approach", "clearance", "gca"})
 _RANGE_AGENCIES = {RadioAgency.RANGE, RadioAgency.NATCF_SALLY, RadioAgency.NATCF_LEE}
 _APPROACH_LABEL_TOKENS = re.compile(r"\b(?:approach|recovery|ils|tacan|gca|par)\b")
 _CLIMB_PATH_CONTEXT = re.compile(r"\b(?:climb|altitude|level)\b")
@@ -364,6 +367,21 @@ def semantic_candidates(
     if best_score <= 0:
         return tuple(candidates)
     return tuple(surface for surface in candidates if scores[surface.id] == best_score)
+
+
+def addresses_controller(text: str) -> bool:
+    """Return whether ``text`` sounds like a call to a controller, at any airfield.
+
+    "Ground" alone proves nothing, as ground crew commands use it too ("Ground Power
+    Connect"), so it only counts along with a request a controller handles.
+    """
+    agency = agency_from_text(text)
+    if agency is not None and agency is not RadioAgency.GROUND:
+        return True
+    opening = normalize(text).split()[:_CALL_OPENING_WORDS]
+    if _CONTROLLER_WORDS.intersection(opening):
+        return True
+    return "ground" in opening and parse_radio_intent(text) is not None
 
 
 def agency_from_text(text: str) -> RadioAgency | None:

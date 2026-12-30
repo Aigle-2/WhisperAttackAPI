@@ -9,11 +9,16 @@ from __future__ import annotations
 
 import re
 from collections.abc import Iterable, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 
 from rapidfuzz import fuzz
 
-from vaivox.domain.commands.dynamic_patterns import PatternMatch, best_dynamic_match
+from vaivox.domain.commands.aircraft_commands import AircraftCommands, describe_choice
+from vaivox.domain.commands.dynamic_patterns import (
+    PatternMatch,
+    best_dynamic_match,
+    is_in_aircraft_scope,
+)
 from vaivox.domain.commands.model import (
     CommandResolution,
     CommandResolutionDecision,
@@ -24,6 +29,7 @@ from vaivox.domain.commands.model import (
     VoiceAttackCommand,
 )
 from vaivox.domain.commands.radio_intents import (
+    addresses_controller,
     agency_from_text,
     parse_radio_intent,
     semantic_candidates,
@@ -81,6 +87,9 @@ class CommandSurfaceResolver:
     contiguously in a longer radio call; the most specific unique label wins. Fuzzy matches
     use the same conservative high/low/margin thresholds as phrase snap, and abstain when
     the best match is too close to the runner-up.
+
+    When the aircraft is known, commands of other aircraft are left out of every phase, and a
+    general command the aircraft replaces resolves to the aircraft's own one (ADR-0015).
     """
 
     def __init__(
@@ -90,13 +99,16 @@ class CommandSurfaceResolver:
         low: float = DEFAULT_LOW,
         margin: float = DEFAULT_MARGIN,
         intent_matching: bool = True,
+        aircraft_commands: AircraftCommands | None = None,
     ) -> None:
-        """Freeze the surface index and resolution thresholds."""
+        """Freeze the surface index, resolution thresholds and aircraft policy."""
         self._surfaces = tuple(surfaces)
         self._high = high
         self._low = low
         self._margin = margin
         self._intent_matching = intent_matching
+        self._aircraft_commands = aircraft_commands or AircraftCommands()
+        self._by_aircraft: dict[str, CommandSurfaceResolver] = {}
 
     @property
     def surfaces(self) -> tuple[CommandSurface, ...]:
@@ -108,9 +120,9 @@ class CommandSurfaceResolver:
 
         Args:
             text: The reconciled command text before typed dispatch.
-            current_aircraft: The live current aircraft (for profile-pattern scope
-                priority, ADR-0012), or ``None`` when unknown. Runtime state is supplied
-                by the caller so the resolver itself stays pure.
+            current_aircraft: The aircraft being flown (ADR-0012, ADR-0015), or ``None``
+                when unknown. Runtime state is supplied by the caller so the resolver
+                itself stays pure.
 
         Returns:
             A command resolution. Only ``RESOLVED`` should trigger typed dispatch.
@@ -118,7 +130,98 @@ class CommandSurfaceResolver:
             useful surface was found and callers may use their legacy fallback.
         """
         query = _normalize(text)
-        if not query or not self._surfaces:
+        if not query:
+            return CommandResolution(CommandResolutionDecision.RAW)
+        if not current_aircraft:
+            return self._resolve_in_scope(text, query, None)
+
+        scoped = self._scoped_to(current_aircraft)
+        # A live mission item keeps its priority over any static command of the same name.
+        exact = scoped._resolve_exact_class(query)
+        if exact is None or not _is_live_mission_action(exact):
+            command = self._aircraft_commands.find(text)
+            if command is not None and not is_in_aircraft_scope(command.aircraft, current_aircraft):
+                # Said word for word, so it is not guessed into something else: VoiceAttack
+                # decides, as the pilot may have a command of their own with that name.
+                return CommandResolution(
+                    CommandResolutionDecision.RESOLVED,
+                    surface=_static_surface(command.phrase),
+                    matched_alias=command.phrase,
+                    score=100.0,
+                    reason_code="other_aircraft",
+                    reason=(
+                        f"'{command.phrase}' is a {'/'.join(command.aircraft)} command, "
+                        f"and you are flying the {current_aircraft}"
+                    ),
+                )
+            if command is not None:
+                own = self._in_own_words(command.phrase, command.phrase, 100.0, current_aircraft)
+                if own is not None:
+                    return own
+        resolution = scoped._resolve_in_scope(text, query, current_aircraft)
+        surface = resolution.surface
+        if (
+            resolution.decision is CommandResolutionDecision.RESOLVED
+            and surface is not None
+            and isinstance(surface.dispatch_target, VoiceAttackCommand)
+        ):
+            own = self._in_own_words(
+                surface.dispatch_target.command_name,
+                resolution.matched_alias,
+                resolution.score,
+                current_aircraft,
+            )
+            if own is not None:
+                return own
+        return resolution
+
+    def _scoped_to(self, aircraft: str) -> CommandSurfaceResolver:
+        """Return this resolver without the static commands of other aircraft."""
+        scoped = self._by_aircraft.get(aircraft)
+        if scoped is None:
+            scoped = CommandSurfaceResolver(
+                [
+                    surface
+                    for surface in self._surfaces
+                    if not isinstance(surface.dispatch_target, VoiceAttackCommand)
+                    or is_in_aircraft_scope(surface.scope.split(","), aircraft)
+                ],
+                high=self._high,
+                low=self._low,
+                margin=self._margin,
+                intent_matching=self._intent_matching,
+            )
+            self._by_aircraft[aircraft] = scoped
+        return scoped
+
+    def _in_own_words(
+        self, phrase: str, matched_alias: str | None, score: float, aircraft: str
+    ) -> CommandResolution | None:
+        """Resolve a general command the aircraft replaces to the aircraft's own command."""
+        own = self._aircraft_commands.replacements(phrase, aircraft)
+        if not own:
+            return None
+        if len(own) == 1:
+            return CommandResolution(
+                CommandResolutionDecision.RESOLVED,
+                surface=_static_surface(own[0]),
+                matched_alias=matched_alias,
+                score=score,
+            )
+        return CommandResolution(
+            CommandResolutionDecision.REJECTED,
+            surface=replace(_static_surface(phrase), available=False),
+            matched_alias=matched_alias,
+            score=score,
+            reason_code="aircraft_command_choice",
+            reason=f"in the {aircraft}, say {describe_choice(own)}",
+        )
+
+    def _resolve_in_scope(
+        self, text: str, query: str, current_aircraft: str | None
+    ) -> CommandResolution:
+        """Run every phase over this resolver's own surfaces."""
+        if not self._surfaces:
             return CommandResolution(CommandResolutionDecision.RAW)
 
         # Structural phase (ADR-0012): a complete, ordered instantiation of a bracketed
@@ -142,13 +245,7 @@ class CommandSurfaceResolver:
             # phases (embedded, semantic, fuzzy) stamp synthetic 100.0 scores and must
             # never hijack a structurally exact VoiceAttack instantiation (ADR-0012).
             exact = self._resolve_exact_class(query)
-            if (
-                exact is not None
-                and exact.decision is CommandResolutionDecision.RESOLVED
-                and exact.surface is not None
-                and exact.surface.available
-                and isinstance(exact.surface.dispatch_target, VaicomF10Action)
-            ):
+            if exact is not None and _is_live_mission_action(exact):
                 return exact
         return _structural_resolution(structural)
 
@@ -229,6 +326,21 @@ class CommandSurfaceResolver:
             return _resolved_or_rejected(best)
 
         best_overall = scored[0]
+        if (
+            _target_kind(best_overall.surface) is DispatchTargetKind.VAICOM_F10_ACTION
+            and self._low <= best_overall.score < self._high
+            and not addresses_controller(query)
+        ):
+            # Abstaining on a mission item sends nothing at all. That protects radio calls
+            # from being answered by a static command, but "switch waypoint four" is not one
+            # just because it faintly looks like "Check in".
+            return CommandResolution(
+                CommandResolutionDecision.RAW,
+                surface=best_overall.surface,
+                matched_alias=best_overall.matched_alias,
+                score=best_overall.score,
+                reason_code="weak_mission_match",
+            )
         if best_overall.score >= self._low:
             return CommandResolution(
                 CommandResolutionDecision.ABSTAINED,
@@ -495,6 +607,27 @@ class CommandSurfaceResolver:
                 reverse=True,
             )
         )
+
+
+def _is_live_mission_action(resolution: CommandResolution) -> bool:
+    surface = resolution.surface
+    return (
+        resolution.decision is CommandResolutionDecision.RESOLVED
+        and surface is not None
+        and surface.available
+        and isinstance(surface.dispatch_target, VaicomF10Action)
+    )
+
+
+def _static_surface(phrase: str) -> CommandSurface:
+    return CommandSurface(
+        id=f"voiceattack:{_normalize(phrase).replace(' ', '-')}",
+        label=phrase,
+        aliases=(),
+        source="voiceattack",
+        scope="global",
+        dispatch_target=VoiceAttackCommand(phrase),
+    )
 
 
 def _best_for_kind(

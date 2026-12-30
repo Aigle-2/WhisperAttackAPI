@@ -18,12 +18,14 @@ from __future__ import annotations
 
 from collections.abc import Callable
 
+from vaivox.domain.commands.aircraft_commands import AircraftPhraseSnapper
 from vaivox.domain.commands.dynamic_patterns import (
     format_voiceattack_pattern,
     voiceattack_pattern_matches,
 )
 from vaivox.domain.commands.model import CommandResolution, CommandSurface
 from vaivox.domain.commands.resolver import CommandSurfaceResolver
+from vaivox.domain.reconciliation.snapper import SnapResult
 
 type CallableAircraft = Callable[[], str | None]
 
@@ -55,7 +57,33 @@ class VoiceAttackDynamicCommandMatcher:
         return self._delegate.resolve(text, current_aircraft=self._get_current_aircraft())
 
 
+class LiveAircraftPhraseSnapper:
+    """Bind the pure per-aircraft snapper to the live current-aircraft source.
+
+    Args:
+        delegate: The frozen domain snapper.
+        get_current_aircraft: Live lookup of the current aircraft, or ``None`` when unknown.
+    """
+
+    def __init__(
+        self, delegate: AircraftPhraseSnapper, get_current_aircraft: CallableAircraft
+    ) -> None:
+        """Wire the domain snapper and the current-aircraft provider."""
+        self._delegate = delegate
+        self._get_current_aircraft = get_current_aircraft
+
+    @property
+    def phrase_index(self) -> tuple[str, ...]:
+        """The delegate's whole phrase index."""
+        return self._delegate.phrase_index
+
+    def snap(self, text: str) -> SnapResult:
+        """Snap ``text``, supplying the live current aircraft to the domain snapper."""
+        return self._delegate.snap(text, current_aircraft=self._get_current_aircraft())
+
+
 __all__ = [
+    "LiveAircraftPhraseSnapper",
     "VoiceAttackDynamicCommandMatcher",
     "format_voiceattack_pattern",
     "voiceattack_pattern_matches",

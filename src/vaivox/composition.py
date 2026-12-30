@@ -46,6 +46,11 @@ from vaivox.application.shutdown import Shutdown
 from vaivox.application.translate_commands import TranslateCommands
 from vaivox.application.utterance_activity import UtteranceActivity
 from vaivox.application.vocabulary_commands import AddWordMapping, ForgetWordMapping
+from vaivox.domain.commands.aircraft_commands import (
+    AircraftCommands,
+    AircraftPhraseSnapper,
+    KnownCommand,
+)
 from vaivox.domain.commands.dynamic_patterns import is_in_aircraft_scope
 from vaivox.domain.commands.interpretation import (
     DEFAULT_MAX_CANDIDATES,
@@ -100,6 +105,7 @@ from vaivox.infrastructure.vocabulary.vaicom_action_aliases import VaicomActionA
 from vaivox.infrastructure.vocabulary.vaicom_generator import VaicomVocabularyGenerator
 from vaivox.infrastructure.voiceattack.dispatcher import TypedCommandDispatcher
 from vaivox.infrastructure.voiceattack.dynamic_patterns import (
+    LiveAircraftPhraseSnapper,
     VoiceAttackDynamicCommandMatcher,
 )
 from vaivox.infrastructure.voiceattack.sink import (
@@ -821,8 +827,21 @@ def build_matching(
     # on every rebuild, not just the snapper path).
     def build(index: Sequence[str], surfaces: Sequence[CommandSurface]) -> MatchingGeneration:
         high, low, margin = resolve_snap_thresholds(config, reporter)
+        aircraft_commands = AircraftCommands(
+            KnownCommand(entry.phrase, entry.aircraft)
+            for entry in load_command_catalog(config.app_data_location)
+        )
         return MatchingGeneration(
-            snapper=PhraseSnapper(index, high=high, low=low, margin=margin),
+            snapper=LiveAircraftPhraseSnapper(
+                AircraftPhraseSnapper(
+                    PhraseSnapper(index, high=high, low=low, margin=margin),
+                    aircraft_commands,
+                    high=high,
+                    low=low,
+                    margin=margin,
+                ),
+                get_current_aircraft,
+            ),
             resolver=VoiceAttackDynamicCommandMatcher(
                 CommandSurfaceResolver(
                     surfaces,
@@ -832,6 +851,7 @@ def build_matching(
                     intent_matching=config.get_bool_setting(
                         "mission_intent_matching_enabled", True
                     ),
+                    aircraft_commands=aircraft_commands,
                 ),
                 get_current_aircraft,
             ),

@@ -17,6 +17,7 @@ import re
 import tempfile
 import unicodedata
 from collections.abc import Iterable
+from dataclasses import replace
 from html.parser import HTMLParser
 from pathlib import Path
 
@@ -1143,6 +1144,8 @@ def _split_alternates(command_string: str) -> list[str]:
     return parts
 
 
+#: Other names VAICOM accepts for the AH-64D's "George".
+_GEORGE_ALIASES = frozenset({"gunner", "steve"})
 _AIRCRAFT_TAG_RE = re.compile(
     r"\b(?:F/A-\d+[A-Z]*|[A-Z]{1,4}-\d{1,3}[A-Z]*(?:-\d+[A-Z]*)?)\b",
     re.IGNORECASE,
@@ -1281,10 +1284,12 @@ def generate_command_catalog(
     Uncapped by default: the list is alphabetical, so any cap silently drops real commands
     from the end of it (the matcher can never reach them), and nothing downstream limits it.
     """
-    return _dedupe_catalog_entries(
-        entry
-        for entry in collect_command_catalog_entries(vaicom_root, saved_games)
-        if _is_command_phrase(entry.phrase)
+    return _tag_crew_aliases(
+        _dedupe_catalog_entries(
+            entry
+            for entry in collect_command_catalog_entries(vaicom_root, saved_games)
+            if _is_command_phrase(entry.phrase)
+        )
     )[:max_phrases]
 
 
@@ -1391,6 +1396,22 @@ def _dedupe_catalog_entries(entries: Iterable[CommandCatalogEntry]) -> list[Comm
             sources=_unique_strings((*previous.sources, *entry.sources)),
         )
     return sorted((merged[key] for key in order), key=lambda entry: entry.phrase.lower())
+
+
+def _tag_crew_aliases(entries: list[CommandCatalogEntry]) -> list[CommandCatalogEntry]:
+    """Give the "Gunner ..." and "Steve ..." commands the aircraft of their "George ..." twin.
+
+    VAICOM accepts the three names for the same crew member, but its export only says which
+    aircraft "George" flies.
+    """
+    aircraft_of = {entry.phrase.casefold(): entry.aircraft for entry in entries}
+    tagged: list[CommandCatalogEntry] = []
+    for entry in entries:
+        name, _, request = entry.phrase.casefold().partition(" ")
+        if not entry.aircraft and name in _GEORGE_ALIASES:
+            entry = replace(entry, aircraft=aircraft_of.get(f"george {request}", ()))
+        tagged.append(entry)
+    return tagged
 
 
 def _unique_strings(values: Iterable[str]) -> tuple[str, ...]:

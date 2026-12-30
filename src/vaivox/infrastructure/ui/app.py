@@ -406,6 +406,7 @@ class VaivoxApp:
                     self._report_mission_f10_source(result)
                 if self.get_current_aircraft() not in (None, aircraft):
                     aircraft = self.get_current_aircraft()
+                    self.writer.write(f"Aircraft: {aircraft}", TAG_GREY)
                     self._start_translating_commands()
             except Exception:
                 _LOGGER.exception("Mission F10 vocabulary refresh failed.")

@@ -164,7 +164,9 @@ but never anything that does I/O (sockets, files, mic, network, UI).
     **unavailable** F10 surface no longer shadows a same-name available static command — the
     resolver falls through to the available VoiceAttack match (and an unavailable homonym no
     longer forces a fuzzy abstention against the live surface); REJECTED stays terminal only
-    when no alternative exists (F10 fail-closed intact).
+    when no alternative exists (F10 fail-closed intact). A fuzzy abstention on an F10 surface
+    sends nothing, so below `high` it only applies to utterances that address a controller
+    (`addresses_controller`); others return RAW and reach the snapper and the AI fallback.
     Static commands dispatch their command name through the
     VoiceAttack sink; live F10 surfaces fire DCS `missionCommands.doAction(ActionIndex)` over
     a UDP datagram (`UdpVaicomF10ActionSink` → `127.0.0.1:33491`, settings
@@ -268,6 +270,15 @@ but never anything that does I/O (sockets, files, mic, network, UI).
     number and negation words to digits and `not` before the guards; adding a language means
     adding an entry there. Aircraft-tagged commands wait until that aircraft is reported. Only
     French is measured (`tools/evaluate_language_model.py --language fr`).
+  - **Aircraft-specific commands** (ADR-0015) ✅: `domain/commands/aircraft_commands.py` holds
+    the policy, applied by the resolver, the snapper and the model shortlist. When the aircraft
+    is known, commands of other aircraft no longer compete, and a general ground crew command
+    the F-4E replaces (chocks, power, air) becomes the F-4E's own (`_REPLACEMENTS`, hand-written;
+    add an aircraft there). Several possible answers reject with the choice to say. A command of
+    another aircraft said word for word is still sent, with a warning, because it may be a
+    command of the pilot's own profile. An unknown aircraft changes nothing. The hook (v12)
+    reads the aircraft from `DCS.getPlayerUnitType`; **not yet confirmed in a live mission**.
+    Gate: `tests/eval/test_aircraft_eval.py`.
   - **Agent API/MCP** (ADR-0010) ✅ read API **+ gated actions + MCP**: introspection
     endpoints `/status`, `/metrics`, `/reconciliations`, `/vocabulary` + `POST
     /reconcile/dry-run` over query use cases (off by default, localhost, optional bearer

@@ -19,6 +19,7 @@ from vaivox.application.record_command import (
     StopAndReconcile,
 )
 from vaivox.application.shutdown import Shutdown
+from vaivox.domain.commands.aircraft_commands import AircraftCommands, KnownCommand
 from vaivox.domain.commands.model import (
     CommandResolution,
     CommandResolutionDecision,
@@ -38,9 +39,7 @@ from vaivox.domain.vocabulary.model import (
     VocabularyEntry,
     VocabularyKind,
 )
-from vaivox.infrastructure.voiceattack.dynamic_patterns import (
-    VoiceAttackDynamicCommandMatcher,
-)
+from vaivox.infrastructure.voiceattack.dynamic_patterns import VoiceAttackDynamicCommandMatcher
 
 FUZZY_WORDS = ["Kobuleti", "Senaki", "Krymsk", "Texaco"]
 _STAMP_TIME = datetime(2026, 6, 18, 12, 0, 0)
@@ -1005,3 +1004,70 @@ def test_simulate_utterance_empty_command_routes_nothing(text):
     assert outcome.destination == "none"
     assert outcome.sent_text == ""
     assert any("nothing dispatched" in message for message in reporter.messages())
+
+
+def _in_aircraft(aircraft: str) -> VoiceAttackDynamicCommandMatcher:
+    commands = AircraftCommands(
+        [
+            KnownCommand("Connect Ground Air"),
+            KnownCommand("Ground Air Connect Left", ("F-4E",)),
+            KnownCommand("Ground Air Connect Right", ("F-4E",)),
+        ]
+    )
+    return VoiceAttackDynamicCommandMatcher(
+        CommandSurfaceResolver([], aircraft_commands=commands), lambda: aircraft
+    )
+
+
+def test_a_request_the_aircraft_answers_in_two_ways_sends_nothing_and_says_what_to_say():
+    command_sink = FakeCommandSink()
+    use_case, reporter, telemetry = _make_stop(
+        FakeRecorder(),
+        FakeSpeechToText(text="Connect ground air"),
+        command_sink=command_sink,
+        config=FakeConfig(fuzzy_words=[]),
+        surface_matcher=_in_aircraft("F-4E-45MC"),
+    )
+
+    use_case.execute()
+
+    assert command_sink.sent == []
+    assert telemetry.outcomes[0].destination == "rejected"
+    assert any("say 'Ground Air Connect Left' or" in line for line in reporter.messages())
+
+
+def test_a_command_of_another_aircraft_is_sent_with_a_visible_warning():
+    command_sink = FakeCommandSink()
+    use_case, reporter, telemetry = _make_stop(
+        FakeRecorder(),
+        FakeSpeechToText(text="Ground air connect left"),
+        command_sink=command_sink,
+        config=FakeConfig(fuzzy_words=[]),
+        surface_matcher=_in_aircraft("F-16C_50"),
+    )
+
+    use_case.execute()
+
+    assert command_sink.sent == ["Ground Air Connect Left"]
+    assert telemetry.outcomes[0].resolution.reason_code == "other_aircraft"
+    assert any(
+        "is a F-4E command, and you are flying the F-16C_50" in message
+        and level is StatusLevel.WARNING
+        for message, level in reporter.lines
+    )
+
+
+def test_a_command_that_faintly_resembles_a_mission_item_still_reaches_voiceattack():
+    command_sink = FakeCommandSink()
+    use_case, _, telemetry = _make_stop(
+        FakeRecorder(),
+        FakeSpeechToText(text="Switch Waypoint quatre"),
+        command_sink=command_sink,
+        config=FakeConfig(fuzzy_words=[]),
+        surface_matcher=CommandSurfaceResolver([_f10_surface("Departure with you")]),
+    )
+
+    use_case.execute()
+
+    assert command_sink.sent == ["Switch Waypoint quatre"]
+    assert telemetry.outcomes[0].resolution.reason_code == "weak_mission_match"

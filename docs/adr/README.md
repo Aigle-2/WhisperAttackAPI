@@ -33,5 +33,6 @@ new reconciliation features are built on top of it.
 | [0012](0012-command-surfaces-and-typed-dispatch.md) | Command surfaces and typed dispatch | Accepted |
 | [0013](0013-language-model-fallback.md) | Language-model fallback for unrecognized commands | Accepted |
 | [0014](0014-one-time-command-translation.md) | One-time command translation for other languages | Accepted |
+| [0015](0015-aircraft-specific-commands.md) | Aircraft-specific commands | Accepted |
 
 The roadmap that consumes these decisions is in [../MIGRATION_PLAN.md](../MIGRATION_PLAN.md).

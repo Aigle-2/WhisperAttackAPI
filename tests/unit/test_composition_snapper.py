@@ -14,7 +14,7 @@ from vaivox.composition import (
     resolve_snap_thresholds,
     resolve_voiceattack_read_timeout,
 )
-from vaivox.domain.commands.model import CommandSurface, VaicomF10Action
+from vaivox.domain.commands.model import CommandSurface, VaicomF10Action, VoiceAttackCommand
 from vaivox.domain.commands.radio_intents import classify_live_surface
 from vaivox.domain.reconciliation.snapper import (
     DEFAULT_HIGH,
@@ -28,8 +28,12 @@ from vaivox.infrastructure.ui.commands_window import (
     filter_command_entries,
     sort_command_entries,
 )
-from vaivox.infrastructure.vocabulary.command_catalog import CommandCatalogEntry
+from vaivox.infrastructure.vocabulary.command_catalog import (
+    COMMAND_CATALOG_FILE,
+    CommandCatalogEntry,
+)
 from vaivox.infrastructure.vocabulary.phrase_index import PHRASE_INDEX_FILE
+from vaivox.infrastructure.vocabulary.vaicom_generator_core import write_command_catalog
 
 
 class FakeRecorder:
@@ -279,3 +283,37 @@ def test_core_commands_window_data_keeps_f4_ground_power_without_tk() -> None:
         "Ground Power Connect",
         "Ground Power Disconnect",
     ]
+
+
+def test_matching_follows_the_aircraft_being_flown(tmp_path) -> None:
+    """ADR-0015: the catalog's aircraft tags reach both matchers, without a reload."""
+    app_dir = tmp_path / "app"
+    data_dir = tmp_path / "data"
+    app_dir.mkdir()
+    data_dir.mkdir()
+    (app_dir / "settings.cfg").write_text("", encoding="utf-8")
+    config = VaivoxConfiguration(str(app_dir), str(data_dir))
+    entries = [
+        CommandCatalogEntry("Place the Wheelchocks", sources=("VAICOM PRO for DCS World.vap",)),
+        CommandCatalogEntry("Ground Chocks Place", aircraft=("F-4E",), sources=("keywords.txt",)),
+    ]
+    phrases = [entry.phrase for entry in entries]
+    write_command_catalog(data_dir / COMMAND_CATALOG_FILE, entries, tmp_path, tmp_path)
+    (data_dir / PHRASE_INDEX_FILE).write_text("\n".join(phrases), encoding="utf-8")
+    aircraft: list[str | None] = [None]
+    matching = build_matching(
+        config, FakeRecorder(), UtteranceActivity(), FakeReporter(), lambda: aircraft[0]
+    )
+
+    def sent(text: str) -> tuple[str, str]:
+        surface = matching.resolve(text).surface
+        assert surface is not None
+        assert isinstance(surface.dispatch_target, VoiceAttackCommand)
+        return surface.dispatch_target.command_name, matching.snap(text).text
+
+    assert sent("place the wheelchocks") == ("Place the Wheelchocks",) * 2
+    aircraft[0] = "F-4E-45MC"
+    assert sent("place the wheelchocks") == ("Ground Chocks Place",) * 2
+    aircraft[0] = "F-16C_50"
+    assert sent("place the wheelchocks") == ("Place the Wheelchocks",) * 2
+    assert matching.phrase_index == tuple(phrases)

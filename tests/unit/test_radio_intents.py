@@ -15,6 +15,7 @@ from vaivox.domain.commands.model import (
     VoiceAttackCommand,
 )
 from vaivox.domain.commands.radio_intents import (
+    addresses_controller,
     agency_from_text,
     classify_live_surface,
     normalize,
@@ -436,3 +437,17 @@ def test_kill_switch_skips_intent_resolution() -> None:
     resolution = resolver.resolve("Departure Lion 5 airborne passing 2000")
 
     assert resolution.decision is not CommandResolutionDecision.RESOLVED
+
+
+@pytest.mark.parametrize(
+    ("text", "expected"),
+    [
+        ("Nellis Ground Lion 5 request taxi", True),
+        ("Kobuleti Tower Lion 5 request takeoff", True),
+        ("Ground Power Connect", False),
+        ("Ground pitot check", False),
+        ("Switch Waypoint quatre", False),
+    ],
+)
+def test_ground_crew_commands_are_not_calls_to_a_controller(text: str, expected: bool) -> None:
+    assert addresses_controller(text) is expected

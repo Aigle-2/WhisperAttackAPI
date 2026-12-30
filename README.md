@@ -236,17 +236,23 @@ The sentence you said and a short list of your command names are sent to the pro
 
 With the AI fallback on, you can also give commands in French, German, Spanish, Italian,
 Portuguese, Dutch, or Polish, alone or mixed with English: "Enlève les wheel chocks" and
-"Enlève les cales" both fire `Remove the Wheelchocks`.
+"Enlève les cales" both fire `Remove the Wheelchocks`, or the F-4E's own command in that aircraft.
 
 In **Settings**, switch on **I also speak another language** and tick yours. VAIVOX then
 translates your command list once, in the background, and keeps the result on your computer. It
 sends about 1,000 commands per language, plus those of your aircraft the first time you fly it.
-With Claude Sonnet, expect roughly $0.25 per language. A cheaper or local model can do it: select
+With Claude Sonnet, the first 1,141 commands cost $0.43 in French. A cheaper or local model can do it: select
 it, let the translation finish, then switch back.
 
 - Only French has been measured so far. Reports on the other languages are welcome.
 - Calls to the mission's F10 menu (tower, ground, clearance) must stay in English.
 - If your words are transcribed as English ones, try an empty `stt_language=` in `settings.cfg`.
+
+### Commands of your aircraft
+
+VAIVOX shows the aircraft it detects in DCS and ignores the commands of the others. In the F-4E,
+"Place the wheelchocks" sends the F-4E's own `Ground Chocks Place`, and the same goes for ground
+power and air. If no aircraft is shown, every command stays available.
 
 ### API key setup
 
